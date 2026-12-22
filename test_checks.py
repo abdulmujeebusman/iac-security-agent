@@ -517,3 +517,33 @@ data "aws_iam_policy_document" "multi_service" {
         '"cognito-idp:*",',
     ]
 
+
+def test_sanitize_review_preserves_lets_and_multiple_review_headings():
+    lets_review = (
+        "Let's review the static findings in main.tf.\n\n"
+        "1. OPEN_INGRESS on line 10 allows traffic from 0.0.0.0/0."
+    )
+    assert sanitize_review(lets_review) == lets_review
+
+    multi_section = (
+        "Overall summary: 2 findings require attention.\n\n"
+        "**Security review of S3**\nPublic-read ACL detected.\n\n"
+        "**Security review of IAM**\nWildcard action detected."
+    )
+    assert sanitize_review(multi_section) == multi_section
+
+
+def test_sanitize_review_strips_think_marker_and_duplicate_with_trailing_newline():
+    assert (
+        sanitize_review("<think>\ncheck grounding rules\n</think>\n\nFinal review.")
+        == "Final review."
+    )
+    assert (
+        sanitize_review("Draft plan.\nNow produce final answer.\n\nFinal review.")
+        == "Final review."
+    )
+
+    review = "## Security Review\n\n- S3_PUBLIC_ACL (line 4): public-read ACL."
+    assert sanitize_review(f"{review}\n\n{review}\n") == review
+
+
