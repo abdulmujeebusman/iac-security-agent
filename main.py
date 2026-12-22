@@ -10,7 +10,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from agent import strip_control_chars  # agent imports the Strands SDK lazily
-from checks import SEVERITY_RANK, run_checks
+from checks import SEVERITY_RANK, TerraformParseError, run_checks
 
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 
@@ -73,14 +73,35 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     load_dotenv()
-    findings = run_checks(terraform_text)
-    exit_code = EXIT_FINDINGS if should_fail(findings, args.fail_on) else EXIT_OK
+    parse_error: TerraformParseError | None = None
+    try:
+        findings = run_checks(terraform_text)
+    except TerraformParseError as exc:
+        parse_error = exc
+        findings = exc.findings
+
+    if parse_error is not None and not findings:
+        print(
+            f"Error: failed to parse {path} at line {parse_error.line}: "
+            "invalid Terraform HCL syntax.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
+    exit_code = (
+        EXIT_USAGE
+        if parse_error is not None
+        else (EXIT_FINDINGS if should_fail(findings, args.fail_on) else EXIT_OK)
+    )
 
     print("=" * 72)
     print("IaC SECURITY REVIEW")
     print("=" * 72)
     print(f"File: {path}")
-    print(f"Static findings: {len(findings)}")
+    if parse_error is not None:
+        print(f"Static findings: {len(findings)} (raw-text secret scan only; HCL parse failed)")
+    else:
+        print(f"Static findings: {len(findings)}")
 
     severity_counts: dict[str, int] = {}
     for finding in findings:
@@ -103,6 +124,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"      {finding['evidence']}")
     else:
         print("\nNo static findings detected.")
+
+    if parse_error is not None:
+        print(
+            f"Error: failed to parse {path} at line {parse_error.line}: "
+            "invalid Terraform HCL syntax.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
     if args.no_ai or not findings:
         return exit_code

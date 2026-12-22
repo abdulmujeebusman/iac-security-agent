@@ -791,4 +791,77 @@ EOF
     assert findings[0]["resource"] == "aws_iam_policy.directive_heredoc"
 
 
+def test_cli_invalid_hcl_exits_2_with_file_and_line(tmp_path, capsys):
+    broken = tmp_path / "broken.tf"
+    broken.write_text(
+        'resource "aws_s3_bucket" "b" {\n'
+        '  bucket = "ok"\n'
+        "  acl =\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    assert main([str(broken), "--no-ai"]) == 2
+    captured = capsys.readouterr()
+    assert str(broken) in captured.err
+    assert "line 3" in captured.err
+    assert "No static findings detected." not in captured.out
+
+    # Even with --no-ai --fail-on high, parse failure must still exit 2.
+    assert main([str(broken), "--no-ai", "--fail-on", "high"]) == 2
+    captured = capsys.readouterr()
+    assert str(broken) in captured.err
+    assert "line 3" in captured.err
+
+
+def test_cli_invalid_hcl_still_reports_redacted_secrets_and_never_calls_ai(
+    tmp_path, capsys, monkeypatch
+):
+    fake_key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    secret_pw = "UltraSecretPass999"
+    broken_secret = tmp_path / "broken_secret.tf"
+    broken_secret.write_text(
+        'resource "aws_db_instance" "db" {\n'
+        f'  password = "{secret_pw}"\n'
+        "}\n"
+        f"# leaked_key = {fake_key}\n"
+        'resource "aws_s3_bucket" "broken" {\n'
+        "  bucket =\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # 1. With --no-ai --fail-on high: CRITICAL secret must not turn exit 2 into exit 1.
+    assert main([str(broken_secret), "--no-ai", "--fail-on", "high"]) == 2
+    captured = capsys.readouterr()
+    assert str(broken_secret) in captured.err
+    assert "line 6" in captured.err
+    assert "HARDCODED_SECRET" in captured.out
+    assert "<redacted>" in captured.out
+    assert secret_pw not in captured.out and secret_pw not in captured.err
+    assert fake_key not in captured.out and fake_key not in captured.err
+
+    # 2. Without --no-ai and with OPENROUTER_API_KEY set: AI must NEVER be called.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-dummy-key")
+    ai_called = False
+
+    def _forbid_ai(*_args, **_kwargs):
+        nonlocal ai_called
+        ai_called = True
+        raise AssertionError("explain_findings must not be called on parse failure")
+
+    import agent
+
+    monkeypatch.setattr(agent, "explain_findings", _forbid_ai)
+
+    assert main([str(broken_secret)]) == 2
+    captured = capsys.readouterr()
+    assert not ai_called
+    assert "AI REVIEW COMMENTS" not in captured.out
+    assert "HARDCODED_SECRET" in captured.out
+    assert secret_pw not in captured.out and secret_pw not in captured.err
+    assert fake_key not in captured.out and fake_key not in captured.err
+
+
+
 

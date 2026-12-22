@@ -29,6 +29,7 @@ from hcl2.rules.containers import ObjectElemRule, ObjectRule, TupleRule
 from hcl2.rules.functions import FunctionCallRule
 from hcl2.rules.literal_rules import LiteralValueRule
 from hcl2.rules.strings import HeredocTemplateRule, InterpolationRule, StringRule
+from lark.exceptions import LarkError
 
 SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
@@ -36,6 +37,23 @@ MAX_EVIDENCE_CHARS = 180
 REDACTED = "<redacted>"
 
 _PLAIN_STR_OPTS = SerializationOptions(preserve_heredocs=False, strip_string_quotes=True)
+
+
+class TerraformParseError(ValueError):
+    """Raised when Terraform HCL cannot be parsed; carries raw-text secret findings."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        line: int = 1,
+        column: int | None = None,
+        findings: list[dict] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.line = line
+        self.column = column
+        self.findings = findings if findings is not None else []
 
 
 @dataclass
@@ -854,6 +872,31 @@ def check_hardcoded_secrets(text: str, tree: LarkRule | None = None) -> list[Fin
                     sval[1],
                     "A sensitive Terraform variable has a literal default value",
                 )
+    else:
+        stripped = strip_comments(text)
+        var_header = re.compile(
+            r'^[ \t]*variable\s+"([^"]+)"\s*\{', re.IGNORECASE | re.MULTILINE
+        )
+        for match in var_header.finditer(stripped):
+            open_brace = match.end() - 1
+            close_end = _fallback_text_block_end(stripped, open_brace)
+            body = stripped[open_brace + 1 : close_end - 1]
+            name_is_sensitive = bool(
+                re.search(_SENSITIVE_NAME, match.group(1), re.IGNORECASE)
+            )
+            marked_sensitive = bool(
+                re.search(r"\bsensitive\s*=\s*true\b", body, re.IGNORECASE)
+            )
+            if not (name_is_sensitive or marked_sensitive):
+                continue
+            default = re.search(r'\bdefault\s*=\s*"([^"\n]*)"', body, re.IGNORECASE)
+            if default and _looks_literal(
+                default.group(1), 1 if marked_sensitive else 8
+            ):
+                add(
+                    _line_number(stripped, match.end() + default.start()),
+                    "A sensitive Terraform variable has a literal default value",
+                )
 
     return findings
 
@@ -925,9 +968,64 @@ AST_CHECKS: tuple[Callable[[LarkRule, str], list[Finding]], ...] = (
 )
 
 
+def _resource_context_fallback(
+    raw_text: str, line: int
+) -> tuple[str | None, str | None, str | None]:
+    """Best-effort resource context on unparseable HCL using closed top-level blocks."""
+    stripped = strip_comments(raw_text)
+    header_re = re.compile(
+        r'^[ \t]*(resource|data|variable)\s+"([^"]+)"(?:\s+"([^"]+)")?\s*\{',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    best: tuple[str | None, str | None, str | None] = (None, None, None)
+    for match in header_re.finditer(stripped):
+        open_brace = match.end() - 1
+        close_end = _fallback_text_block_end(stripped, open_brace)
+        if close_end > len(stripped) or stripped[close_end - 1] != "}":
+            continue
+        start_line = _line_number(stripped, match.start())
+        end_line = _line_number(stripped, close_end - 1)
+        if not (start_line <= line <= end_line):
+            continue
+        kind = match.group(1).lower()
+        first, second = match.group(2), match.group(3)
+        if kind in {"resource", "data"} and second:
+            prefix = "data." if kind == "data" else ""
+            best = (f"{prefix}{first}.{second}", first, second)
+        elif kind == "variable":
+            best = (f"variable.{first}", "variable", first)
+    return best
+
+
 def run_checks(terraform_text: str) -> list[dict]:
     """Run all checks and return JSON-friendly finding dictionaries."""
-    tree = hcl2.parses(terraform_text)
+    try:
+        tree = hcl2.parses(terraform_text)
+    except (LarkError, RuntimeError) as exc:
+        max_line = max(len(terraform_text.splitlines()), 1)
+        raw_line = getattr(exc, "line", None)
+        err_line = min(max(int(raw_line), 1), max_line) if raw_line is not None else 1
+        raw_col = getattr(exc, "column", None)
+        err_col = int(raw_col) if raw_col is not None else None
+
+        secret_findings = check_hardcoded_secrets(terraform_text, tree=None)
+        secret_findings.sort(
+            key=lambda item: (item.line, SEVERITY_RANK.get(item.severity, 99), item.rule_id)
+        )
+        for finding in secret_findings:
+            (
+                finding.resource,
+                finding.resource_type,
+                finding.resource_name,
+            ) = _resource_context_fallback(terraform_text, finding.line)
+
+        raise TerraformParseError(
+            f"invalid Terraform HCL syntax at line {err_line}",
+            line=err_line,
+            column=err_col,
+            findings=[finding.to_dict() for finding in secret_findings],
+        ) from exc
+
     findings: list[Finding] = []
 
     for check in AST_CHECKS:
