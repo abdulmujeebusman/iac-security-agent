@@ -475,3 +475,45 @@ EOF
     assert len(findings) == 1
     assert findings[0]["resource"] == "aws_iam_policy.mixed"
     assert findings[0]["evidence"] == 'Action   = "*"'
+
+
+def test_iam_service_wildcards_are_detected():
+    terraform = '''
+resource "aws_iam_policy" "s3_full" {
+  name = "s3-full"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "s3:*"
+        Resource = "arn:aws:s3:::my-bucket/*"
+      },
+      {
+        Effect   = "Deny"
+        Action   = "s3:*"
+        Resource = "*"
+      },
+    ]
+  })
+}
+
+data "aws_iam_policy_document" "multi_service" {
+  statement {
+    actions = [
+      "s3:GetObject",
+      "s3:Get*",
+      "iam:*",
+      "cognito-idp:*",
+    ]
+    resources = ["arn:aws:s3:::my-bucket/*"]
+  }
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert [f["evidence"] for f in findings] == [
+        'Action   = "s3:*"',
+        '"iam:*",',
+        '"cognito-idp:*",',
+    ]
+

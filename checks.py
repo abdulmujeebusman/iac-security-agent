@@ -355,7 +355,8 @@ _IAM_ATTRIBUTE = re.compile(
     r'"?\b(actions?|resources?)"?\s*[=:]\s*(\[[^\]]*\]|"[^"\n]*")',
     re.IGNORECASE,
 )
-_IAM_WILDCARD_VALUE = re.compile(r'"\*(?::\*)?"')
+_IAM_ACTION_WILDCARD = re.compile(r'"(?:\*(?::\*)?|[A-Za-z][A-Za-z0-9-]*:\*)"')
+_IAM_RESOURCE_WILDCARD = re.compile(r'"\*"')
 _IAM_DENY_EFFECT = re.compile(r'"?\beffect"?\s*[=:]\s*"deny"', re.IGNORECASE)
 
 
@@ -372,24 +373,28 @@ def check_wildcard_iam(text: str) -> list[Finding]:
     findings: list[Finding] = []
     seen: set[int] = set()
 
-    # Catches `Action = "*"`, `"Action": "*"`, `actions = ["s3:GetObject", "*"]`.
+    # Catches `Action = "*"`, `"Action": "s3:*"`, `actions = ["s3:GetObject", "*"]`.
     for match in _IAM_ATTRIBUTE.finditer(text):
-        wildcard = _IAM_WILDCARD_VALUE.search(match.group(2))
-        if not wildcard or _is_deny_statement(text, match.start()):
+        is_action = match.group(1).lower().startswith("action")
+        pattern = _IAM_ACTION_WILDCARD if is_action else _IAM_RESOURCE_WILDCARD
+        wildcards = list(pattern.finditer(match.group(2)))
+        if not wildcards or _is_deny_statement(text, match.start()):
             continue
-        line = _line_number(text, match.start(2) + wildcard.start())
-        if line in seen:
-            continue
-        seen.add(line)
-        findings.append(
-            Finding(
-                "IAM_WILDCARD",
-                "HIGH",
-                "IAM policy grants a wildcard action or resource",
-                line,
-                _evidence(text, line),
+
+        for wildcard in wildcards:
+            line = _line_number(text, match.start(2) + wildcard.start())
+            if line in seen:
+                continue
+            seen.add(line)
+            findings.append(
+                Finding(
+                    "IAM_WILDCARD",
+                    "HIGH",
+                    "IAM policy grants a wildcard action or resource",
+                    line,
+                    _evidence(text, line),
+                )
             )
-        )
     return findings
 
 
