@@ -413,3 +413,199 @@ def test_prompt_treats_findings_as_untrusted_data():
 def test_model_output_is_stripped_of_terminal_escapes():
     assert strip_control_chars("ok\x1b[31mred\x1b]0;title\x07\x00\n") == "okred\n"
     assert "\x1b" not in sanitize_review("**Security review of x**\x1b[2J done")
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: correctness regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_iam_deny_statements_with_wildcards_are_not_flagged():
+    terraform = '''
+data "aws_iam_policy_document" "enforce_tls" {
+  statement {
+    effect = "Deny"
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+    actions   = ["*"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_policy" "mixed" {
+  name = "mixed-policy"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Deny"
+        Action   = "*"
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "*"
+        Resource = "arn:aws:s3:::my-bucket/*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "heredoc_deny" {
+  name   = "heredoc-deny"
+  role   = "demo"
+  policy = <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert len(findings) == 1
+    assert findings[0]["resource"] == "aws_iam_policy.mixed"
+    assert findings[0]["evidence"] == 'Action   = "*"'
+
+
+def test_iam_service_wildcards_are_detected():
+    terraform = '''
+resource "aws_iam_policy" "s3_full" {
+  name = "s3-full"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "s3:*"
+        Resource = "arn:aws:s3:::my-bucket/*"
+      },
+      {
+        Effect   = "Deny"
+        Action   = "s3:*"
+        Resource = "*"
+      },
+    ]
+  })
+}
+
+data "aws_iam_policy_document" "multi_service" {
+  statement {
+    actions = [
+      "s3:GetObject",
+      "s3:Get*",
+      "iam:*",
+      "cognito-idp:*",
+    ]
+    resources = ["arn:aws:s3:::my-bucket/*"]
+  }
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert [f["evidence"] for f in findings] == [
+        'Action   = "s3:*"',
+        '"iam:*",',
+        '"cognito-idp:*",',
+    ]
+
+
+def test_sanitize_review_preserves_lets_and_multiple_review_headings():
+    lets_review = (
+        "Let's review the static findings in main.tf.\n\n"
+        "1. OPEN_INGRESS on line 10 allows traffic from 0.0.0.0/0."
+    )
+    assert sanitize_review(lets_review) == lets_review
+
+    multi_section = (
+        "Overall summary: 2 findings require attention.\n\n"
+        "**Security review of S3**\nPublic-read ACL detected.\n\n"
+        "**Security review of IAM**\nWildcard action detected."
+    )
+    assert sanitize_review(multi_section) == multi_section
+
+
+def test_sanitize_review_strips_think_marker_and_duplicate_with_trailing_newline():
+    assert (
+        sanitize_review("<think>\ncheck grounding rules\n</think>\n\nFinal review.")
+        == "Final review."
+    )
+    assert (
+        sanitize_review("Draft plan.\nNow produce final answer.\n\nFinal review.")
+        == "Final review."
+    )
+
+    review = "## Security Review\n\n- S3_PUBLIC_ACL (line 4): public-read ACL."
+    assert sanitize_review(f"{review}\n\n{review}\n") == review
+
+
+def test_s3_bucket_logging_with_literal_bucket_name_is_recognized():
+    terraform = '''
+resource "aws_s3_bucket" "app" {
+  bucket = "my-app-bucket"
+}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "my-logs-bucket"
+}
+
+resource "aws_s3_bucket_logging" "app" {
+  bucket        = "my-app-bucket"
+  target_bucket = "my-logs-bucket"
+  target_prefix = "app/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert len(logging_findings) == 1
+    assert logging_findings[0]["resource"] == "aws_s3_bucket.logs"
+
+
+def test_s3_bucket_logging_interpolated_names_do_not_collide():
+    terraform = '''
+resource "aws_s3_bucket" "prod" {
+  bucket = "${var.prod}-data"
+}
+
+resource "aws_s3_bucket" "dev" {
+  bucket = "${var.dev}-data"
+}
+
+resource "aws_s3_bucket_logging" "prod" {
+  bucket        = "${var.prod}-data"
+  target_bucket = "central-logs"
+  target_prefix = "prod/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert len(logging_findings) == 1
+    assert logging_findings[0]["resource"] == "aws_s3_bucket.dev"
+
+
+def test_s3_bucket_logging_with_interpolated_resource_reference():
+    terraform = '''
+resource "aws_s3_bucket" "app" {
+  bucket = "my-app-bucket"
+}
+
+resource "aws_s3_bucket_logging" "app" {
+  bucket        = "${aws_s3_bucket.app.id}"
+  target_bucket = "central-logs"
+  target_prefix = "app/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert logging_findings == []

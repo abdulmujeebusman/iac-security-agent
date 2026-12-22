@@ -250,34 +250,33 @@ def build_prompt(findings: list[dict], terraform_path: str) -> str:
 
 
 def sanitize_review(text: str) -> str:
-    """Strip leaked model planning/reasoning text and de-duplicate drafts.
+    """Strip leaked <think> blocks, final-answer markers, and exact duplicates.
 
-    Safety net for models (e.g. Gemma 4's native thinking mode) whose
-    reasoning-channel tokens sometimes leak into the response content
-    instead of being stripped upstream by the provider, and for cases
-    where the final review itself gets duplicated in the response.
+    Only unambiguous model scaffolding and verbatim duplicate reviews are
+    removed; if unsure, keep the text so real review prose is never lost.
     """
     text = strip_control_chars(text)
 
-    # If a "final answer" marker exists, keep only what follows it.
-    marker_pattern = re.compile(r'now produce final answer\.?', re.IGNORECASE)
+    # Remove closed <think>...</think> reasoning blocks.
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
+
+    # If a "Now produce final answer" marker exists, keep what follows it.
+    marker_pattern = re.compile(r"now produce (?:the )?final answer\.?", re.IGNORECASE)
     matches = list(marker_pattern.finditer(text))
     if matches:
-        text = text[matches[-1].end():].strip()
+        after = text[matches[-1].end():].strip()
+        if after:
+            text = after
 
-    # Fallback: strip any leading paragraph(s) containing first-person planning verbs.
-    text = re.sub(
-        r'^(?:(?:we (?:need|must|should)|let\'s|i will|first,? i).*?\n\n)+',
-        '', text, flags=re.IGNORECASE | re.DOTALL
-    ).strip()
+    text = text.strip()
 
-    # De-duplicate: find the SECOND occurrence of the review's opening marker
-    # ("**Security review of ...") and cut there. This is robust to whitespace
-    # differences between the two copies, unlike a hard midpoint split.
-    header_pattern = re.compile(r'\*\*Security review of')
-    header_matches = list(header_pattern.finditer(text))
-    if len(header_matches) > 1:
-        text = text[header_matches[1].start():].strip()
+    # Collapse an exact duplicate review separated by whitespace.
+    mid = len(text) // 2
+    if text and text[mid].isspace():
+        left = text[:mid].rstrip()
+        right = text[mid:].lstrip()
+        if left == right:
+            text = left
 
     return text
 

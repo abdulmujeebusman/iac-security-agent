@@ -143,6 +143,61 @@ def _block_end(text: str, open_brace: int) -> int:
     return len(text)
 
 
+def _skip_quoted_string(text: str, start: int) -> int:
+    """Return the index just past the ``"`` closing ``text[start]``."""
+    i, n = start + 1, len(text)
+    while i < n and text[i] != "\n":
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text.startswith(("$${", "%%{"), i):
+            i += 3
+            continue
+        if text.startswith(("${", "%{"), i):
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text[i] == '"':
+                    i = _skip_quoted_string(text, i)
+                    continue
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                i += 1
+            continue
+        if text[i] == '"':
+            return i + 1
+        i += 1
+    return i
+
+
+def _without_nested_blocks(body: str) -> str:
+    """Return ``body`` with direct ``{ ... }`` child blocks removed, keeping quoted strings intact."""
+    parts: list[str] = []
+    depth = 0
+    i, n = 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == '"':
+            end = _skip_quoted_string(body, i)
+            if depth == 0:
+                parts.append(body[i:end])
+            i = end
+        elif ch == "{":
+            depth += 1
+            i += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            i += 1
+        else:
+            if depth == 0:
+                parts.append(ch)
+            i += 1
+    return "".join(parts)
+
+
 def _enclosing_blocks(text: str, position: int) -> list[tuple[str, int]]:
     """Return ``(header, open_brace_index)`` for each block around ``position``.
 
@@ -210,8 +265,18 @@ def _matches(pattern: str, text: str, flags: int = re.IGNORECASE) -> list[tuple[
 
 
 _BUCKET_REF = re.compile(
-    r"\bbucket\s*=\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\b", re.IGNORECASE
+    r"\bbucket\s*=\s*(?:"
+    r"aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\b"
+    r'|"\$\{\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\s*\}"'
+    r")",
+    re.IGNORECASE,
 )
+_BUCKET_LITERAL = re.compile(r'\bbucket\s*=\s*"([^"\n]+)"', re.IGNORECASE)
+
+
+def _bucket_ref_name(body: str) -> str | None:
+    match = _BUCKET_REF.search(body)
+    return (match.group(1) or match.group(2)) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -256,11 +321,11 @@ def check_public_s3(text: str) -> list[Finding]:
 
     # Link aws_s3_bucket_public_access_block resources to the bucket they control.
     for match, body in _iter_blocks(text, "resource", "aws_s3_bucket_public_access_block"):
-        bucket_match = _BUCKET_REF.search(body)
-        if not bucket_match:
+        ref_name = _bucket_ref_name(body)
+        if not ref_name:
             continue
 
-        target_resource = f"aws_s3_bucket.{bucket_match.group(1)}"
+        target_resource = f"aws_s3_bucket.{ref_name}"
         start_line = _line_number(text, match.start())
         end_line = start_line + body.count("\n") + 1
 
@@ -341,31 +406,46 @@ _IAM_ATTRIBUTE = re.compile(
     r'"?\b(actions?|resources?)"?\s*[=:]\s*(\[[^\]]*\]|"[^"\n]*")',
     re.IGNORECASE,
 )
-_IAM_WILDCARD_VALUE = re.compile(r'"\*(?::\*)?"')
+_IAM_ACTION_WILDCARD = re.compile(r'"(?:\*(?::\*)?|[A-Za-z][A-Za-z0-9-]*:\*)"')
+_IAM_RESOURCE_WILDCARD = re.compile(r'"\*"')
+_IAM_DENY_EFFECT = re.compile(r'"?\beffect"?\s*[=:]\s*"deny"', re.IGNORECASE)
+
+
+def _is_deny_statement(text: str, position: int) -> bool:
+    blocks = _enclosing_blocks(text, position)
+    if not blocks:
+        return False
+    _, open_brace = blocks[0]
+    statement_body = text[open_brace + 1 : _block_end(text, open_brace) - 1]
+    return bool(_IAM_DENY_EFFECT.search(_without_nested_blocks(statement_body)))
 
 
 def check_wildcard_iam(text: str) -> list[Finding]:
     findings: list[Finding] = []
     seen: set[int] = set()
 
-    # Catches `Action = "*"`, `"Action": "*"`, `actions = ["s3:GetObject", "*"]`.
+    # Catches `Action = "*"`, `"Action": "s3:*"`, `actions = ["s3:GetObject", "*"]`.
     for match in _IAM_ATTRIBUTE.finditer(text):
-        wildcard = _IAM_WILDCARD_VALUE.search(match.group(2))
-        if not wildcard:
+        is_action = match.group(1).lower().startswith("action")
+        pattern = _IAM_ACTION_WILDCARD if is_action else _IAM_RESOURCE_WILDCARD
+        wildcards = list(pattern.finditer(match.group(2)))
+        if not wildcards or _is_deny_statement(text, match.start()):
             continue
-        line = _line_number(text, match.start(2) + wildcard.start())
-        if line in seen:
-            continue
-        seen.add(line)
-        findings.append(
-            Finding(
-                "IAM_WILDCARD",
-                "HIGH",
-                "IAM policy grants a wildcard action or resource",
-                line,
-                _evidence(text, line),
+
+        for wildcard in wildcards:
+            line = _line_number(text, match.start(2) + wildcard.start())
+            if line in seen:
+                continue
+            seen.add(line)
+            findings.append(
+                Finding(
+                    "IAM_WILDCARD",
+                    "HIGH",
+                    "IAM policy grants a wildcard action or resource",
+                    line,
+                    _evidence(text, line),
+                )
             )
-        )
     return findings
 
 
@@ -447,17 +527,29 @@ def check_missing_logging(text: str) -> list[Finding]:
 
     # Buckets with logging configured inline or via aws_s3_bucket_logging.
     configured_buckets: set[str] = set()
+    configured_bucket_literals: set[str] = set()
 
     for _, body in _iter_blocks(text, "resource", "aws_s3_bucket_logging"):
-        bucket_match = _BUCKET_REF.search(body)
-        if bucket_match:
-            configured_buckets.add(bucket_match.group(1))
+        top_body = _without_nested_blocks(body)
+        ref_name = _bucket_ref_name(top_body)
+        if ref_name:
+            configured_buckets.add(ref_name)
+            continue
+        literal_match = _BUCKET_LITERAL.search(top_body)
+        if literal_match:
+            configured_bucket_literals.add(literal_match.group(1))
 
     for match, body in _iter_blocks(text, "resource", "aws_s3_bucket"):
         bucket_name = match.group(2)
         if not bucket_name:
             continue
-        if bucket_name in configured_buckets or re.search(r"\blogging\s*\{", body, re.IGNORECASE):
+        literal_match = _BUCKET_LITERAL.search(_without_nested_blocks(body))
+        literal_bucket = literal_match.group(1) if literal_match else None
+        if (
+            bucket_name in configured_buckets
+            or (literal_bucket and literal_bucket in configured_bucket_literals)
+            or re.search(r"\blogging\s*\{", body, re.IGNORECASE)
+        ):
             continue
 
         line = _line_number(text, match.start())
