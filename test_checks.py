@@ -547,3 +547,27 @@ def test_sanitize_review_strips_think_marker_and_duplicate_with_trailing_newline
     assert sanitize_review(f"{review}\n\n{review}\n") == review
 
 
+def test_s3_bucket_logging_with_literal_bucket_name_is_recognized():
+    terraform = '''
+resource "aws_s3_bucket" "app" {
+  bucket = "my-app-bucket"
+}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "my-logs-bucket"
+}
+
+resource "aws_s3_bucket_logging" "app" {
+  bucket        = "my-app-bucket"
+  target_bucket = "my-logs-bucket"
+  target_prefix = "app/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert len(logging_findings) == 1
+    assert logging_findings[0]["resource"] == "aws_s3_bucket.logs"
+
+
+

@@ -226,6 +226,7 @@ def _matches(pattern: str, text: str, flags: int = re.IGNORECASE) -> list[tuple[
 _BUCKET_REF = re.compile(
     r"\bbucket\s*=\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\b", re.IGNORECASE
 )
+_BUCKET_LITERAL = re.compile(r'\bbucket\s*=\s*"([^"\n]+)"', re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -476,17 +477,29 @@ def check_missing_logging(text: str) -> list[Finding]:
 
     # Buckets with logging configured inline or via aws_s3_bucket_logging.
     configured_buckets: set[str] = set()
+    configured_bucket_literals: set[str] = set()
 
     for _, body in _iter_blocks(text, "resource", "aws_s3_bucket_logging"):
-        bucket_match = _BUCKET_REF.search(body)
+        top_body = _without_nested_blocks(body)
+        bucket_match = _BUCKET_REF.search(top_body)
         if bucket_match:
             configured_buckets.add(bucket_match.group(1))
+            continue
+        literal_match = _BUCKET_LITERAL.search(top_body)
+        if literal_match:
+            configured_bucket_literals.add(literal_match.group(1))
 
     for match, body in _iter_blocks(text, "resource", "aws_s3_bucket"):
         bucket_name = match.group(2)
         if not bucket_name:
             continue
-        if bucket_name in configured_buckets or re.search(r"\blogging\s*\{", body, re.IGNORECASE):
+        literal_match = _BUCKET_LITERAL.search(_without_nested_blocks(body))
+        literal_bucket = literal_match.group(1) if literal_match else None
+        if (
+            bucket_name in configured_buckets
+            or (literal_bucket and literal_bucket in configured_bucket_literals)
+            or re.search(r"\blogging\s*\{", body, re.IGNORECASE)
+        ):
             continue
 
         line = _line_number(text, match.start())
