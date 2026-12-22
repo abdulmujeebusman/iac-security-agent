@@ -570,4 +570,42 @@ resource "aws_s3_bucket_logging" "app" {
     assert logging_findings[0]["resource"] == "aws_s3_bucket.logs"
 
 
+def test_s3_bucket_logging_interpolated_names_do_not_collide():
+    terraform = '''
+resource "aws_s3_bucket" "prod" {
+  bucket = "${var.prod}-data"
+}
 
+resource "aws_s3_bucket" "dev" {
+  bucket = "${var.dev}-data"
+}
+
+resource "aws_s3_bucket_logging" "prod" {
+  bucket        = "${var.prod}-data"
+  target_bucket = "central-logs"
+  target_prefix = "prod/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert len(logging_findings) == 1
+    assert logging_findings[0]["resource"] == "aws_s3_bucket.dev"
+
+
+def test_s3_bucket_logging_with_interpolated_resource_reference():
+    terraform = '''
+resource "aws_s3_bucket" "app" {
+  bucket = "my-app-bucket"
+}
+
+resource "aws_s3_bucket_logging" "app" {
+  bucket        = "${aws_s3_bucket.app.id}"
+  target_bucket = "central-logs"
+  target_prefix = "app/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert logging_findings == []

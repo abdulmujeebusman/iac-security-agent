@@ -143,17 +143,58 @@ def _block_end(text: str, open_brace: int) -> int:
     return len(text)
 
 
+def _skip_quoted_string(text: str, start: int) -> int:
+    """Return the index just past the ``"`` closing ``text[start]``."""
+    i, n = start + 1, len(text)
+    while i < n and text[i] != "\n":
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text.startswith(("$${", "%%{"), i):
+            i += 3
+            continue
+        if text.startswith(("${", "%{"), i):
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text[i] == '"':
+                    i = _skip_quoted_string(text, i)
+                    continue
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                i += 1
+            continue
+        if text[i] == '"':
+            return i + 1
+        i += 1
+    return i
+
+
 def _without_nested_blocks(body: str) -> str:
-    """Return ``body`` with direct ``{ ... }`` child blocks removed."""
+    """Return ``body`` with direct ``{ ... }`` child blocks removed, keeping quoted strings intact."""
     parts: list[str] = []
-    i = 0
-    while i < len(body):
-        brace = body.find("{", i)
-        if brace == -1:
-            parts.append(body[i:])
-            break
-        parts.append(body[i:brace])
-        i = _block_end(body, brace)
+    depth = 0
+    i, n = 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == '"':
+            end = _skip_quoted_string(body, i)
+            if depth == 0:
+                parts.append(body[i:end])
+            i = end
+        elif ch == "{":
+            depth += 1
+            i += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            i += 1
+        else:
+            if depth == 0:
+                parts.append(ch)
+            i += 1
     return "".join(parts)
 
 
@@ -224,9 +265,18 @@ def _matches(pattern: str, text: str, flags: int = re.IGNORECASE) -> list[tuple[
 
 
 _BUCKET_REF = re.compile(
-    r"\bbucket\s*=\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\b", re.IGNORECASE
+    r"\bbucket\s*=\s*(?:"
+    r"aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\b"
+    r'|"\$\{\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\s*\}"'
+    r")",
+    re.IGNORECASE,
 )
 _BUCKET_LITERAL = re.compile(r'\bbucket\s*=\s*"([^"\n]+)"', re.IGNORECASE)
+
+
+def _bucket_ref_name(body: str) -> str | None:
+    match = _BUCKET_REF.search(body)
+    return (match.group(1) or match.group(2)) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -271,11 +321,11 @@ def check_public_s3(text: str) -> list[Finding]:
 
     # Link aws_s3_bucket_public_access_block resources to the bucket they control.
     for match, body in _iter_blocks(text, "resource", "aws_s3_bucket_public_access_block"):
-        bucket_match = _BUCKET_REF.search(body)
-        if not bucket_match:
+        ref_name = _bucket_ref_name(body)
+        if not ref_name:
             continue
 
-        target_resource = f"aws_s3_bucket.{bucket_match.group(1)}"
+        target_resource = f"aws_s3_bucket.{ref_name}"
         start_line = _line_number(text, match.start())
         end_line = start_line + body.count("\n") + 1
 
@@ -481,9 +531,9 @@ def check_missing_logging(text: str) -> list[Finding]:
 
     for _, body in _iter_blocks(text, "resource", "aws_s3_bucket_logging"):
         top_body = _without_nested_blocks(body)
-        bucket_match = _BUCKET_REF.search(top_body)
-        if bucket_match:
-            configured_buckets.add(bucket_match.group(1))
+        ref_name = _bucket_ref_name(top_body)
+        if ref_name:
+            configured_buckets.add(ref_name)
             continue
         literal_match = _BUCKET_LITERAL.search(top_body)
         if literal_match:
