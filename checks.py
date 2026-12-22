@@ -1,29 +1,41 @@
-"""Simple, explainable security checks for Terraform source files.
+"""Explainable security checks for Terraform source files.
 
-These checks intentionally use lightweight regex/text matching. They are not a
-replacement for a full Terraform parser or a production security scanner.
-
-Hardening notes:
-- Comments are blanked out (positions preserved) before most checks run, so a
-  commented-out ``acl = "public-read"`` is not reported and comment text never
-  ends up in finding evidence.
-- Secret checks run on the *original* text, because a credential committed in a
-  comment is still a leaked credential. Their evidence is always redacted so the
-  secret is never printed to logs or sent to the LLM.
-- Block boundaries are found with brace matching instead of non-greedy regexes,
-  so nested blocks (``validation {}``, ``versioning {}``) don't truncate a body.
+Architecture notes:
+- Structural misconfiguration checks run on the ``python-hcl2`` syntax tree so
+  comments, braces inside quoted strings, heredocs, multi-line lists,
+  ``jsonencode(...)`` expressions, and nested quotes inside ``${...}``
+  interpolations are parsed with exact 1-based line numbers.
+- Inline JSON policy strings and heredocs are parsed as JSON with line tracking;
+  if template expressions (e.g. ``${...}``) make an inline policy invalid JSON,
+  a comment-stripped text fallback analyses it so templated policies are never
+  skipped silently.
+- Secret checks run on the *original* raw text so credentials committed in
+  comments or heredocs are still caught. Secret evidence is always redacted.
 """
 
 from __future__ import annotations
 
+import json.decoder as _jd
 import re
+import sys
 from dataclasses import asdict, dataclass
-from typing import Callable
+from typing import Any, Callable, Iterator
+
+import hcl2
+from hcl2 import SerializationOptions
+from hcl2.rules.abstract import LarkRule
+from hcl2.rules.base import AttributeRule, BlockRule, ExprTermRule
+from hcl2.rules.containers import ObjectElemRule, ObjectRule, TupleRule
+from hcl2.rules.functions import FunctionCallRule
+from hcl2.rules.literal_rules import LiteralValueRule
+from hcl2.rules.strings import HeredocTemplateRule, InterpolationRule, StringRule
 
 SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 MAX_EVIDENCE_CHARS = 180
 REDACTED = "<redacted>"
+
+_PLAIN_STR_OPTS = SerializationOptions(preserve_heredocs=False, strip_string_quotes=True)
 
 
 @dataclass
@@ -43,7 +55,7 @@ class Finding:
 
 
 # ---------------------------------------------------------------------------
-# Text helpers
+# Text helpers (kept for raw-text secret scanning and templated policy fallback)
 # ---------------------------------------------------------------------------
 
 _HEREDOC_START = re.compile(r"<<-?\s*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\r?\n")
@@ -130,310 +142,536 @@ def _redacted_evidence(text: str, line: int) -> str:
     return _clean(value)[:MAX_EVIDENCE_CHARS]
 
 
-def _block_end(text: str, open_brace: int) -> int:
-    """Return the index just past the ``}`` matching ``text[open_brace]``."""
-    depth = 0
-    for i in range(open_brace, len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return len(text)
-
-
-def _skip_quoted_string(text: str, start: int) -> int:
-    """Return the index just past the ``"`` closing ``text[start]``."""
-    i, n = start + 1, len(text)
-    while i < n and text[i] != "\n":
-        if text[i] == "\\":
-            i += 2
-            continue
-        if text.startswith(("$${", "%%{"), i):
-            i += 3
-            continue
-        if text.startswith(("${", "%{"), i):
-            i += 2
-            depth = 1
-            while i < n and depth > 0:
-                if text[i] == '"':
-                    i = _skip_quoted_string(text, i)
-                    continue
-                if text[i] == "{":
-                    depth += 1
-                elif text[i] == "}":
-                    depth -= 1
-                i += 1
-            continue
-        if text[i] == '"':
-            return i + 1
-        i += 1
-    return i
-
-
-def _without_nested_blocks(body: str) -> str:
-    """Return ``body`` with direct ``{ ... }`` child blocks removed, keeping quoted strings intact."""
-    parts: list[str] = []
-    depth = 0
-    i, n = 0, len(body)
-    while i < n:
-        ch = body[i]
-        if ch == '"':
-            end = _skip_quoted_string(body, i)
-            if depth == 0:
-                parts.append(body[i:end])
-            i = end
-        elif ch == "{":
-            depth += 1
-            i += 1
-        elif ch == "}":
-            if depth > 0:
-                depth -= 1
-            i += 1
-        else:
-            if depth == 0:
-                parts.append(ch)
-            i += 1
-    return "".join(parts)
-
-
-def _enclosing_blocks(text: str, position: int) -> list[tuple[str, int]]:
-    """Return ``(header, open_brace_index)`` for each block around ``position``.
-
-    Ordered innermost first. ``header`` is the text on the line before ``{``,
-    e.g. ``ingress`` or ``resource "aws_security_group" "web"``.
-    """
-    blocks: list[tuple[str, int]] = []
-    depth = 0
-    for i in range(position - 1, -1, -1):
-        ch = text[i]
-        if ch == "}":
-            depth += 1
-        elif ch == "{":
-            if depth == 0:
-                line_start = text.rfind("\n", 0, i) + 1
-                blocks.append((text[line_start:i].strip(), i))
-            else:
-                depth -= 1
-    return blocks
-
-
-def _resource_header(header: str) -> tuple[str, str] | None:
-    match = re.match(r'resource\s+"([^"]+)"\s+"([^"]+)"', header)
-    return (match.group(1), match.group(2)) if match else None
-
-
-def _iter_blocks(text: str, kind: str, type_pattern: str = r"[^\"]+"):
-    """Yield ``(match, body)`` for ``kind "type" ["name"] { ... }`` blocks."""
-    pattern = re.compile(
-        rf'^[ \t]*{kind}\s+"({type_pattern})"(?:\s+"([^"]+)")?\s*\{{',
-        re.IGNORECASE | re.MULTILINE,
-    )
-    for match in pattern.finditer(text):
-        open_brace = match.end() - 1
-        yield match, text[open_brace + 1 : _block_end(text, open_brace) - 1]
-
-
-def _resource_context(
-    text: str, line: int
-) -> tuple[str | None, str | None, str | None]:
-    """Return the innermost ``resource``/``variable`` block containing a line."""
-    lines = text.splitlines(keepends=True)
-    if not 0 < line <= len(lines):
-        return None, None, None
-
-    position = sum(len(item) for item in lines[: line - 1])
-    # Look from the end of the line so attributes on the header line count too.
-    position += len(lines[line - 1].rstrip("\r\n"))
-
-    for header, _ in _enclosing_blocks(text, position):
-        match = re.match(r'(resource|data|variable)\s+"([^"]+)"(?:\s+"([^"]+)")?', header)
-        if not match:
-            continue
-        kind, first, second = match.group(1).lower(), match.group(2), match.group(3)
-        if kind in {"resource", "data"} and second:
-            prefix = "data." if kind == "data" else ""
-            return f"{prefix}{first}.{second}", first, second
-        return f"{kind}.{first}", kind, first
-
-    return None, None, None
-
-
 def _matches(pattern: str, text: str, flags: int = re.IGNORECASE) -> list[tuple[int, str]]:
     return [(_line_number(text, m.start()), m.group(0)) for m in re.finditer(pattern, text, flags)]
 
 
-_BUCKET_REF = re.compile(
-    r"\bbucket\s*=\s*(?:"
-    r"aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\b"
-    r'|"\$\{\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\s*\}"'
-    r")",
+# ---------------------------------------------------------------------------
+# HCL2 AST helpers
+# ---------------------------------------------------------------------------
+
+def _walk_ast(node: LarkRule, ancestors: tuple[LarkRule, ...] = ()) -> Iterator[tuple[LarkRule, tuple[LarkRule, ...]]]:
+    """Yield ``(rule_node, ancestors)`` in pre-order across the HCL2 IR tree."""
+    yield node, ancestors
+    next_ancestors = ancestors + (node,)
+    for child in getattr(node, "children", ()) or ():
+        if isinstance(child, LarkRule):
+            yield from _walk_ast(child, next_ancestors)
+
+
+def _block_parts(block: BlockRule) -> tuple[str, list[str]]:
+    labels = [str(lbl.serialize(_PLAIN_STR_OPTS)) for lbl in block.labels]
+    if not labels:
+        return "", []
+    return labels[0].lower(), labels[1:]
+
+
+def _key_name(node: AttributeRule | ObjectElemRule) -> str:
+    if isinstance(node, AttributeRule):
+        return str(node.identifier.serialize(_PLAIN_STR_OPTS))
+    raw = str(node.key.serialize(_PLAIN_STR_OPTS))
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        return raw[1:-1]
+    return raw
+
+
+def _unwrap_expr(node: Any) -> Any:
+    while isinstance(node, ExprTermRule):
+        non_none = [c for c in node.children if c is not None]
+        if len(non_none) != 1:
+            return node
+        node = non_none[0]
+    return node
+
+
+def _has_interpolation(string_rule: StringRule) -> bool:
+    for node, _ in _walk_ast(string_rule):
+        if isinstance(node, InterpolationRule):
+            return True
+    return False
+
+
+def _string_value(node: Any) -> tuple[str, int, bool] | None:
+    """Return ``(text, line, has_interpolation)`` if ``node`` is a string literal."""
+    inner = _unwrap_expr(node)
+    if isinstance(inner, StringRule):
+        return (
+            str(inner.serialize(_PLAIN_STR_OPTS)),
+            inner.meta.line,
+            _has_interpolation(inner),
+        )
+    return None
+
+
+def _iter_string_values(expr: Any) -> list[tuple[str, int, bool]]:
+    inner = _unwrap_expr(expr)
+    if isinstance(inner, StringRule):
+        item = _string_value(inner)
+        return [item] if item else []
+    if isinstance(inner, TupleRule):
+        items: list[tuple[str, int, bool]] = []
+        for elem in inner.elements:
+            item = _string_value(elem)
+            if item:
+                items.append(item)
+        return items
+    return []
+
+
+def _is_bool_literal(expr: Any, expected: bool) -> tuple[bool, int]:
+    inner = _unwrap_expr(expr)
+    if isinstance(inner, LiteralValueRule) and inner.serialize() is expected:
+        return True, inner.meta.line
+    return False, 0
+
+
+def _block_direct_attr(block: BlockRule, name: str) -> AttributeRule | None:
+    target = name.lower()
+    for child in block.body.children:
+        if isinstance(child, AttributeRule) and _key_name(child).lower() == target:
+            return child
+    return None
+
+
+_S3_BUCKET_REF_SERIALIZED = re.compile(
+    r'^"?\$\{\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\s*\}"?$',
     re.IGNORECASE,
 )
-_BUCKET_LITERAL = re.compile(r'\bbucket\s*=\s*"([^"\n]+)"', re.IGNORECASE)
 
 
-def _bucket_ref_name(body: str) -> str | None:
-    match = _BUCKET_REF.search(body)
-    return (match.group(1) or match.group(2)) if match else None
+def _extract_s3_bucket_ref(expr: Any) -> str | None:
+    serialized = str(expr.serialize()).strip()
+    match = _S3_BUCKET_REF_SERIALIZED.match(serialized)
+    return match.group(1) if match else None
+
+
+def _resource_context_from_tree(
+    tree: LarkRule, line: int
+) -> tuple[str | None, str | None, str | None]:
+    """Return the innermost ``resource``/``data``/``variable`` block containing ``line``."""
+    best: tuple[str | None, str | None, str | None] = (None, None, None)
+    for node, _ in _walk_ast(tree):
+        if not isinstance(node, BlockRule) or node.meta.empty:
+            continue
+        if not (node.meta.line <= line <= node.meta.end_line):
+            continue
+        kind, labels = _block_parts(node)
+        if kind in {"resource", "data"} and len(labels) >= 2:
+            prefix = "data." if kind == "data" else ""
+            best = (f"{prefix}{labels[0]}.{labels[1]}", labels[0], labels[1])
+        elif kind == "variable" and len(labels) >= 1:
+            best = (f"variable.{labels[0]}", "variable", labels[0])
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Line-preserving JSON parser & text fallback for inline IAM policy strings
+# ---------------------------------------------------------------------------
+
+def _parse_json_with_lines(raw_json: str, base_line: int) -> tuple[str, Any, int]:
+    """Parse RFC 8259 JSON into ``(kind, value, line)`` tuples."""
+    ws = _jd.WHITESPACE.match
+    n = len(raw_json)
+
+    def line_at(idx: int) -> int:
+        return base_line + raw_json.count("\n", 0, idx)
+
+    def parse_at(idx: int) -> tuple[tuple[str, Any, int], int]:
+        idx = ws(raw_json, idx).end()
+        if idx >= n:
+            raise ValueError("unexpected end of JSON")
+        ch = raw_json[idx]
+        line = line_at(idx)
+
+        if ch == '"':
+            val, end = _jd.scanstring(raw_json, idx + 1)
+            return ("str", val, line), end
+
+        if ch == "{":
+            items: list[tuple[str, tuple[str, Any, int], int]] = []
+            idx = ws(raw_json, idx + 1).end()
+            if idx < n and raw_json[idx] == "}":
+                return ("obj", items, line), idx + 1
+            while True:
+                idx = ws(raw_json, idx).end()
+                if idx >= n or raw_json[idx] != '"':
+                    raise ValueError("expected JSON object key")
+                key_line = line_at(idx)
+                key, idx = _jd.scanstring(raw_json, idx + 1)
+                idx = ws(raw_json, idx).end()
+                if idx >= n or raw_json[idx] != ":":
+                    raise ValueError("expected ':'")
+                val_node, idx = parse_at(idx + 1)
+                items.append((key, val_node, key_line))
+                idx = ws(raw_json, idx).end()
+                if idx < n and raw_json[idx] == "}":
+                    return ("obj", items, line), idx + 1
+                if idx >= n or raw_json[idx] != ",":
+                    raise ValueError("expected ',' or '}'")
+                idx += 1
+
+        if ch == "[":
+            arr: list[tuple[str, Any, int]] = []
+            idx = ws(raw_json, idx + 1).end()
+            if idx < n and raw_json[idx] == "]":
+                return ("arr", arr, line), idx + 1
+            while True:
+                elem, idx = parse_at(idx)
+                arr.append(elem)
+                idx = ws(raw_json, idx).end()
+                if idx < n and raw_json[idx] == "]":
+                    return ("arr", arr, line), idx + 1
+                if idx >= n or raw_json[idx] != ",":
+                    raise ValueError("expected ',' or ']'")
+                idx += 1
+
+        for literal, value in (("true", True), ("false", False), ("null", None)):
+            if raw_json.startswith(literal, idx):
+                return ("lit", value, line), idx + len(literal)
+
+        num_match = _jd.NUMBER_RE.match(raw_json, idx)
+        if not num_match:
+            raise ValueError("invalid JSON token")
+        return ("num", num_match.group(0), line), num_match.end()
+
+    root, end_idx = parse_at(0)
+    if ws(raw_json, end_idx).end() != n:
+        raise ValueError("trailing data after JSON value")
+    return root
 
 
 # ---------------------------------------------------------------------------
 # Checks
 # ---------------------------------------------------------------------------
 
-def check_public_s3(text: str) -> list[Finding]:
+_PUBLIC_ACLS = {"public-read", "public-read-write", "authenticated-read"}
+_PUBLIC_GRANT_URI = re.compile(
+    r"acs\.amazonaws\.com/groups/global/(?:AllUsers|AuthenticatedUsers)",
+    re.IGNORECASE,
+)
+_PUBLIC_ACCESS_BLOCK_ATTRS = {
+    "block_public_acls",
+    "block_public_policy",
+    "ignore_public_acls",
+    "restrict_public_buckets",
+}
+
+
+def check_public_s3(tree: LarkRule, raw_text: str) -> list[Finding]:
     findings: list[Finding] = []
+    seen_acl_lines: set[int] = set()
 
-    patterns = [
-        r"\bacl\s*=\s*\"(?:public-read|public-read-write|authenticated-read)\"",
-        # Grants to the AllUsers / AuthenticatedUsers groups are public ACLs too.
-        r"acs\.amazonaws\.com/groups/global/(?:AllUsers|AuthenticatedUsers)",
-    ]
-    for pattern in patterns:
-        for line, _ in _matches(pattern, text):
-            findings.append(
-                Finding(
-                    "S3_PUBLIC_ACL",
-                    "HIGH",
-                    "S3 bucket may be publicly accessible",
-                    line,
-                    _evidence(text, line),
-                )
-            )
-
-    # Explicitly disabled public-access-block settings are also risky.
-    pattern = (
-        r"\b(?:block_public_acls|block_public_policy|ignore_public_acls|"
-        r"restrict_public_buckets)\s*=\s*false\b"
-    )
-    for line, _ in _matches(pattern, text):
+    def add_public_acl(line: int) -> None:
+        if line in seen_acl_lines:
+            return
+        seen_acl_lines.add(line)
         findings.append(
             Finding(
-                "S3_PUBLIC_ACCESS_BLOCK_DISABLED",
+                "S3_PUBLIC_ACL",
                 "HIGH",
-                "S3 public-access protection is disabled",
+                "S3 bucket may be publicly accessible",
                 line,
-                _evidence(text, line),
+                _evidence(raw_text, line),
             )
         )
 
-    # Link aws_s3_bucket_public_access_block resources to the bucket they control.
-    for match, body in _iter_blocks(text, "resource", "aws_s3_bucket_public_access_block"):
-        ref_name = _bucket_ref_name(body)
-        if not ref_name:
-            continue
+    for node, ancestors in _walk_ast(tree):
+        if isinstance(node, (AttributeRule, ObjectElemRule)):
+            key = _key_name(node).lower()
+            if key == "acl":
+                sval = _string_value(node.expression)
+                if sval and not sval[2] and sval[0].lower() in _PUBLIC_ACLS:
+                    add_public_acl(sval[1])
+            elif key in _PUBLIC_ACCESS_BLOCK_ATTRS:
+                is_false, line = _is_bool_literal(node.expression, False)
+                if is_false:
+                    target_resource = None
+                    for anc in reversed(ancestors):
+                        if isinstance(anc, BlockRule):
+                            kind, labels = _block_parts(anc)
+                            if (
+                                kind == "resource"
+                                and labels
+                                and labels[0].lower() == "aws_s3_bucket_public_access_block"
+                            ):
+                                bucket_attr = _block_direct_attr(anc, "bucket")
+                                ref = _extract_s3_bucket_ref(bucket_attr.expression) if bucket_attr else None
+                                if ref:
+                                    target_resource = f"aws_s3_bucket.{ref}"
+                                break
+                    findings.append(
+                        Finding(
+                            "S3_PUBLIC_ACCESS_BLOCK_DISABLED",
+                            "HIGH",
+                            "S3 public-access protection is disabled",
+                            line,
+                            _evidence(raw_text, line),
+                            target_resource=target_resource,
+                        )
+                    )
 
-        target_resource = f"aws_s3_bucket.{ref_name}"
-        start_line = _line_number(text, match.start())
-        end_line = start_line + body.count("\n") + 1
+        elif isinstance(node, StringRule):
+            text_val = str(node.serialize(_PLAIN_STR_OPTS))
+            if _PUBLIC_GRANT_URI.search(text_val):
+                add_public_acl(node.meta.line)
 
-        for finding in findings:
-            if (
-                finding.rule_id == "S3_PUBLIC_ACCESS_BLOCK_DISABLED"
-                and start_line <= finding.line <= end_line
-            ):
-                finding.target_resource = target_resource
+        elif isinstance(node, HeredocTemplateRule):
+            body = str(node.serialize(_PLAIN_STR_OPTS))
+            base_line = node.meta.line + 1
+            for match in _PUBLIC_GRANT_URI.finditer(body):
+                add_public_acl(base_line + body.count("\n", 0, match.start()))
 
     return findings
 
 
-_OPEN_CIDR = re.compile(r'"(0\.0\.0\.0/0|::/0)"')
-_CIDR_ATTRIBUTE = re.compile(
-    r"\b(cidr_blocks|ipv6_cidr_blocks|cidr_block|ipv6_cidr_block|cidr_ipv4|cidr_ipv6)"
-    r"\s*=\s*(\[[^\]]*\]|\"[^\"\n]*\")",
-    re.IGNORECASE,
-)
+_CIDR_ATTRS = {
+    "cidr_blocks",
+    "ipv6_cidr_blocks",
+    "cidr_block",
+    "ipv6_cidr_block",
+    "cidr_ipv4",
+    "cidr_ipv6",
+}
 
 
-def _is_ingress(text: str, position: int) -> bool:
-    """Decide whether a CIDR attribute at ``position`` controls inbound traffic."""
-    blocks = _enclosing_blocks(text, position)
-    if not blocks:
-        return False
+def _is_ingress_context(ancestors: tuple[LarkRule, ...]) -> bool:
+    """Decide whether a CIDR attribute inside ``ancestors`` controls inbound traffic."""
+    for anc in reversed(ancestors):
+        if isinstance(anc, (AttributeRule, ObjectElemRule)):
+            key = _key_name(anc).lower()
+            if key == "ingress":
+                return True
+            if key in {"egress", "route"}:
+                return False
+            continue
 
-    inner_header, open_brace = blocks[0]
-    inner_word = inner_header.split()[0].lower() if inner_header.split() else ""
+        if not isinstance(anc, BlockRule):
+            continue
 
-    # dynamic "ingress" { content { cidr_blocks = ... } }
-    if inner_word == "content" and len(blocks) > 1:
-        dynamic = re.match(r'dynamic\s+"([^"]+)"', blocks[1][0])
-        if dynamic:
-            inner_word = dynamic.group(1).lower()
+        kind, labels = _block_parts(anc)
+        if kind == "content":
+            continue
+        if kind == "dynamic" and labels:
+            kind = labels[0].lower()
 
-    if inner_word == "ingress":
-        return True
-    if inner_word in {"egress", "route"}:
-        return False
+        if kind == "ingress":
+            return True
+        if kind in {"egress", "route"}:
+            return False
 
-    resource = _resource_header(inner_header)
-    if not resource:
-        return False
+        if kind == "resource" and len(labels) >= 2:
+            rtype = labels[0].lower()
+            if rtype == "aws_vpc_security_group_ingress_rule":
+                return True
+            if rtype == "aws_security_group_rule":
+                type_attr = _block_direct_attr(anc, "type")
+                sval = _string_value(type_attr.expression) if type_attr else None
+                return bool(sval and not sval[2] and sval[0].lower() == "ingress")
+            if rtype == "aws_network_acl_rule":
+                egress_attr = _block_direct_attr(anc, "egress")
+                if egress_attr and _is_bool_literal(egress_attr.expression, True)[0]:
+                    return False
+                return True
+            return False
 
-    resource_type, _ = resource
-    body = text[open_brace : _block_end(text, open_brace)]
-
-    if resource_type == "aws_vpc_security_group_ingress_rule":
-        return True
-    if resource_type == "aws_security_group_rule":
-        return bool(re.search(r'\btype\s*=\s*"ingress"', body, re.IGNORECASE))
-    if resource_type == "aws_network_acl_rule":
-        egress = re.search(r"\begress\s*=\s*(true|false)", body, re.IGNORECASE)
-        return not (egress and egress.group(1).lower() == "true")
     return False
 
 
-def check_open_ingress(text: str) -> list[Finding]:
+def check_open_ingress(tree: LarkRule, raw_text: str) -> list[Finding]:
     findings: list[Finding] = []
 
-    for match in _CIDR_ATTRIBUTE.finditer(text):
-        open_cidr = _OPEN_CIDR.search(match.group(2))
-        if not open_cidr or not _is_ingress(text, match.start()):
+    for node, ancestors in _walk_ast(tree):
+        if not isinstance(node, (AttributeRule, ObjectElemRule)):
+            continue
+        if _key_name(node).lower() not in _CIDR_ATTRS:
+            continue
+        if not _is_ingress_context(ancestors):
             continue
 
-        line = _line_number(text, match.start(2) + open_cidr.start())
-        if open_cidr.group(1) == "::/0":
-            title = "Network ingress is open to the entire IPv6 internet"
-        else:
-            title = "Network ingress is open to the entire IPv4 internet"
-        findings.append(Finding("OPEN_INGRESS", "HIGH", title, line, _evidence(text, line)))
+        for val, line, has_interp in _iter_string_values(node.expression):
+            if has_interp or val not in {"0.0.0.0/0", "::/0"}:
+                continue
+            if val == "::/0":
+                title = "Network ingress is open to the entire IPv6 internet"
+            else:
+                title = "Network ingress is open to the entire IPv4 internet"
+            findings.append(Finding("OPEN_INGRESS", "HIGH", title, line, _evidence(raw_text, line)))
 
     return findings
 
 
-_IAM_ATTRIBUTE = re.compile(
+_IAM_ACTION_WILDCARD_VALUE = re.compile(r"^(?:\*(?::\*)?|[A-Za-z][A-Za-z0-9-]*:\*)$")
+
+# Fallback regexes used only when an inline policy string/heredoc is not valid JSON
+# (for example, when Terraform template expressions like `${...}` are spliced in).
+_FALLBACK_IAM_ATTRIBUTE = re.compile(
     r'"?\b(actions?|resources?)"?\s*[=:]\s*(\[[^\]]*\]|"[^"\n]*")',
     re.IGNORECASE,
 )
-_IAM_ACTION_WILDCARD = re.compile(r'"(?:\*(?::\*)?|[A-Za-z][A-Za-z0-9-]*:\*)"')
-_IAM_RESOURCE_WILDCARD = re.compile(r'"\*"')
-_IAM_DENY_EFFECT = re.compile(r'"?\beffect"?\s*[=:]\s*"deny"', re.IGNORECASE)
+_FALLBACK_ACTION_WILDCARD = re.compile(r'"(?:\*(?::\*)?|[A-Za-z][A-Za-z0-9-]*:\*)"')
+_FALLBACK_RESOURCE_WILDCARD = re.compile(r'"\*"')
+_FALLBACK_DENY_EFFECT = re.compile(r'"?\beffect"?\s*[=:]\s*"deny"', re.IGNORECASE)
 
 
-def _is_deny_statement(text: str, position: int) -> bool:
-    blocks = _enclosing_blocks(text, position)
-    if not blocks:
-        return False
-    _, open_brace = blocks[0]
-    statement_body = text[open_brace + 1 : _block_end(text, open_brace) - 1]
-    return bool(_IAM_DENY_EFFECT.search(_without_nested_blocks(statement_body)))
+def _container_is_deny(ancestors: tuple[LarkRule, ...]) -> bool:
+    """True when the innermost enclosing HCL block or object sets ``effect = "Deny"``."""
+    for anc in reversed(ancestors):
+        if isinstance(anc, BlockRule):
+            effect_attr = _block_direct_attr(anc, "effect")
+            sval = _string_value(effect_attr.expression) if effect_attr else None
+            return bool(sval and not sval[2] and sval[0].lower() == "deny")
+        if isinstance(anc, ObjectRule):
+            for child in anc.children:
+                if isinstance(child, ObjectElemRule) and _key_name(child).lower() == "effect":
+                    sval = _string_value(child.expression)
+                    return bool(sval and not sval[2] and sval[0].lower() == "deny")
+            return False
+    return False
 
 
-def check_wildcard_iam(text: str) -> list[Finding]:
-    findings: list[Finding] = []
-    seen: set[int] = set()
+def _scan_json_iam_node(
+    node: tuple[str, Any, int],
+    raw_text: str,
+    seen: set[int],
+    findings: list[Finding],
+) -> None:
+    kind, val, _ = node
+    if kind == "arr":
+        for item in val:
+            _scan_json_iam_node(item, raw_text, seen, findings)
+        return
+    if kind != "obj":
+        return
 
-    # Catches `Action = "*"`, `"Action": "s3:*"`, `actions = ["s3:GetObject", "*"]`.
-    for match in _IAM_ATTRIBUTE.finditer(text):
-        is_action = match.group(1).lower().startswith("action")
-        pattern = _IAM_ACTION_WILDCARD if is_action else _IAM_RESOURCE_WILDCARD
-        wildcards = list(pattern.finditer(match.group(2)))
-        if not wildcards or _is_deny_statement(text, match.start()):
+    is_deny = any(
+        k.lower() == "effect" and v[0] == "str" and v[1].lower() == "deny"
+        for k, v, _ in val
+    )
+
+    for key, child, _ in val:
+        lower_key = key.lower()
+        if lower_key in {"action", "actions", "resource", "resources"}:
+            if is_deny:
+                continue
+            is_action = lower_key.startswith("action")
+            candidates: list[tuple[str, int]] = []
+            if child[0] == "str":
+                candidates.append((child[1], child[2]))
+            elif child[0] == "arr":
+                candidates.extend((el[1], el[2]) for el in child[1] if el[0] == "str")
+
+            for s_val, line in candidates:
+                matched = (
+                    bool(_IAM_ACTION_WILDCARD_VALUE.match(s_val))
+                    if is_action
+                    else s_val == "*"
+                )
+                if matched and line not in seen:
+                    seen.add(line)
+                    findings.append(
+                        Finding(
+                            "IAM_WILDCARD",
+                            "HIGH",
+                            "IAM policy grants a wildcard action or resource",
+                            line,
+                            _evidence(raw_text, line),
+                        )
+                    )
+        else:
+            _scan_json_iam_node(child, raw_text, seen, findings)
+
+
+def _fallback_text_block_end(text: str, open_brace: int) -> int:
+    depth = 0
+    i, n = open_brace, len(text)
+    while i < n:
+        if text[i] == '"':
+            i += 1
+            while i < n and text[i] != '"' and text[i] != "\n":
+                i += 2 if text[i] == "\\" else 1
+            i += 1
             continue
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
 
+
+def _fallback_is_deny_in_text(body: str, position: int) -> bool:
+    """Locate innermost ``{ ... }`` around ``position`` in a templated policy string."""
+    spans: list[tuple[int, int]] = []
+    stack: list[int] = []
+    i, n = 0, len(body)
+    while i < n:
+        if body[i] == '"':
+            i += 1
+            while i < n and body[i] != '"' and body[i] != "\n":
+                i += 2 if body[i] == "\\" else 1
+            i += 1
+            continue
+        if body.startswith("${", i) or body.startswith("%{", i):
+            end = _fallback_text_block_end(body, i + 1)
+            i = end
+            continue
+        if body[i] == "{":
+            stack.append(i)
+        elif body[i] == "}" and stack:
+            spans.append((stack.pop(), i + 1))
+        i += 1
+    while stack:
+        spans.append((stack.pop(), n))
+
+    enclosing = [(s, e) for s, e in spans if s < position < e]
+    if not enclosing:
+        return False
+    open_b, close_e = max(enclosing, key=lambda pair: pair[0])
+    inner = body[open_b + 1 : close_e - 1]
+
+    # Strip child `{ ... }` blocks before checking `Effect = "Deny"`.
+    parts: list[str] = []
+    depth = 0
+    j = 0
+    while j < len(inner):
+        if inner[j] == '"':
+            end_q = j + 1
+            while end_q < len(inner) and inner[end_q] != '"' and inner[end_q] != "\n":
+                end_q += 2 if inner[end_q] == "\\" else 1
+            if depth == 0:
+                parts.append(inner[j : end_q + 1])
+            j = end_q + 1
+            continue
+        if inner[j] == "{":
+            depth += 1
+        elif inner[j] == "}" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            parts.append(inner[j])
+        j += 1
+
+    return bool(_FALLBACK_DENY_EFFECT.search("".join(parts)))
+
+
+def _scan_templated_policy_fallback(
+    body: str,
+    base_line: int,
+    raw_text: str,
+    seen: set[int],
+    findings: list[Finding],
+) -> None:
+    stripped = strip_comments(body)
+    for match in _FALLBACK_IAM_ATTRIBUTE.finditer(stripped):
+        is_action = match.group(1).lower().startswith("action")
+        pattern = _FALLBACK_ACTION_WILDCARD if is_action else _FALLBACK_RESOURCE_WILDCARD
+        wildcards = list(pattern.finditer(match.group(2)))
+        if not wildcards or _fallback_is_deny_in_text(stripped, match.start()):
+            continue
         for wildcard in wildcards:
-            line = _line_number(text, match.start(2) + wildcard.start())
+            offset = match.start(2) + wildcard.start()
+            line = base_line + stripped.count("\n", 0, offset)
             if line in seen:
                 continue
             seen.add(line)
@@ -443,25 +681,109 @@ def check_wildcard_iam(text: str) -> list[Finding]:
                     "HIGH",
                     "IAM policy grants a wildcard action or resource",
                     line,
-                    _evidence(text, line),
+                    _evidence(raw_text, line),
                 )
             )
+
+
+def _analyse_inline_policy_text(
+    policy_text: str,
+    base_line: int,
+    raw_text: str,
+    seen: set[int],
+    findings: list[Finding],
+    *,
+    always_fallback: bool = False,
+) -> None:
+    trimmed = policy_text.lstrip()
+    if not trimmed.startswith(("{", "[")):
+        if always_fallback:
+            _scan_templated_policy_fallback(policy_text, base_line, raw_text, seen, findings)
+        return
+    try:
+        json_tree = _parse_json_with_lines(policy_text, base_line)
+    except Exception:
+        # Never skip a templated/non-JSON inline policy silently.
+        _scan_templated_policy_fallback(policy_text, base_line, raw_text, seen, findings)
+        return
+    _scan_json_iam_node(json_tree, raw_text, seen, findings)
+
+
+_POLICY_ATTR_NAMES = {"policy", "assume_role_policy"}
+
+
+def check_wildcard_iam(tree: LarkRule, raw_text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    seen: set[int] = set()
+
+    for node, ancestors in _walk_ast(tree):
+        if isinstance(node, (AttributeRule, ObjectElemRule)):
+            key = _key_name(node).lower()
+            if key in {"action", "actions", "resource", "resources"}:
+                if _container_is_deny(ancestors):
+                    continue
+                is_action = key.startswith("action")
+                for val, line, has_interp in _iter_string_values(node.expression):
+                    if has_interp:
+                        continue
+                    matched = (
+                        bool(_IAM_ACTION_WILDCARD_VALUE.match(val))
+                        if is_action
+                        else val == "*"
+                    )
+                    if matched and line not in seen:
+                        seen.add(line)
+                        findings.append(
+                            Finding(
+                                "IAM_WILDCARD",
+                                "HIGH",
+                                "IAM policy grants a wildcard action or resource",
+                                line,
+                                _evidence(raw_text, line),
+                            )
+                        )
+            elif key in _POLICY_ATTR_NAMES:
+                inner_expr = _unwrap_expr(node.expression)
+                if isinstance(inner_expr, FunctionCallRule):
+                    fn_name = str(inner_expr.children[0].serialize(_PLAIN_STR_OPTS))
+                    if fn_name.lower() != "jsonencode":
+                        print(
+                            f"Warning: line {node.meta.line}: policy expression "
+                            f"'{fn_name}(...)' cannot be statically analysed.",
+                            file=sys.stderr,
+                        )
+
+        elif isinstance(node, HeredocTemplateRule):
+            body = str(node.serialize(_PLAIN_STR_OPTS))
+            _analyse_inline_policy_text(
+                body, node.meta.line + 1, raw_text, seen, findings, always_fallback=True
+            )
+
+        elif isinstance(node, StringRule):
+            body = str(node.serialize(_PLAIN_STR_OPTS))
+            _analyse_inline_policy_text(body, node.meta.line, raw_text, seen, findings)
+
     return findings
 
 
-def check_unencrypted_storage(text: str) -> list[Finding]:
+def check_unencrypted_storage(tree: LarkRule, raw_text: str) -> list[Finding]:
     findings: list[Finding] = []
-    # `\b` stops `encrypted` from also matching inside `storage_encrypted`.
-    for line, _ in _matches(r"\b(?:storage_)?encrypted\s*=\s*false\b", text):
-        findings.append(
-            Finding(
-                "UNENCRYPTED_STORAGE",
-                "HIGH",
-                "Storage encryption is explicitly disabled",
-                line,
-                _evidence(text, line),
+    for node, _ in _walk_ast(tree):
+        if not isinstance(node, (AttributeRule, ObjectElemRule)):
+            continue
+        if _key_name(node).lower() not in {"encrypted", "storage_encrypted"}:
+            continue
+        is_false, line = _is_bool_literal(node.expression, False)
+        if is_false:
+            findings.append(
+                Finding(
+                    "UNENCRYPTED_STORAGE",
+                    "HIGH",
+                    "Storage encryption is explicitly disabled",
+                    line,
+                    _evidence(raw_text, line),
+                )
             )
-        )
     return findings
 
 
@@ -477,8 +799,8 @@ def _looks_literal(value: str, min_length: int = 8) -> bool:
     return len(value) >= min_length and "${" not in value
 
 
-def check_hardcoded_secrets(text: str) -> list[Finding]:
-    """Detect credentials. Runs on the original text; evidence is redacted."""
+def check_hardcoded_secrets(text: str, tree: LarkRule | None = None) -> list[Finding]:
+    """Detect credentials. Runs on the original raw text; evidence is redacted."""
     findings: list[Finding] = []
     seen: set[int] = set()
 
@@ -505,69 +827,96 @@ def check_hardcoded_secrets(text: str) -> list[Finding]:
 
     # A sensitive variable (by name or `sensitive = true`) with a literal
     # default instead of being supplied from a secret store / TF_VAR_*.
-    for match, body in _iter_blocks(text, "variable"):
-        name_is_sensitive = re.search(_SENSITIVE_NAME, match.group(1), re.IGNORECASE)
-        marked_sensitive = re.search(r"\bsensitive\s*=\s*true\b", body, re.IGNORECASE)
-        if not (name_is_sensitive or marked_sensitive):
-            continue
-
-        default = re.search(r'\bdefault\s*=\s*"([^"\n]*)"', body, re.IGNORECASE)
-        if default and _looks_literal(default.group(1), 1 if marked_sensitive else 8):
-            body_start = match.end()
-            add(
-                _line_number(text, body_start + default.start()),
-                "A sensitive Terraform variable has a literal default value",
+    if tree is not None:
+        for child in tree.body.children:
+            if not isinstance(child, BlockRule):
+                continue
+            kind, labels = _block_parts(child)
+            if kind != "variable" or not labels:
+                continue
+            var_name = labels[0]
+            name_is_sensitive = bool(re.search(_SENSITIVE_NAME, var_name, re.IGNORECASE))
+            sens_attr = _block_direct_attr(child, "sensitive")
+            marked_sensitive = bool(
+                sens_attr and _is_bool_literal(sens_attr.expression, True)[0]
             )
+            if not (name_is_sensitive or marked_sensitive):
+                continue
+
+            default_attr = _block_direct_attr(child, "default")
+            sval = _string_value(default_attr.expression) if default_attr else None
+            if (
+                sval
+                and not sval[2]
+                and _looks_literal(sval[0], 1 if marked_sensitive else 8)
+            ):
+                add(
+                    sval[1],
+                    "A sensitive Terraform variable has a literal default value",
+                )
 
     return findings
 
 
-def check_missing_logging(text: str) -> list[Finding]:
+def check_missing_logging(tree: LarkRule, raw_text: str) -> list[Finding]:
     findings: list[Finding] = []
 
-    # Buckets with logging configured inline or via aws_s3_bucket_logging.
     configured_buckets: set[str] = set()
-    configured_bucket_literals: set[str] = set()
+    configured_bucket_exprs: set[str] = set()
 
-    for _, body in _iter_blocks(text, "resource", "aws_s3_bucket_logging"):
-        top_body = _without_nested_blocks(body)
-        ref_name = _bucket_ref_name(top_body)
+    for child in tree.body.children:
+        if not isinstance(child, BlockRule):
+            continue
+        kind, labels = _block_parts(child)
+        if kind != "resource" or len(labels) < 2 or labels[0].lower() != "aws_s3_bucket_logging":
+            continue
+        bucket_attr = _block_direct_attr(child, "bucket")
+        if not bucket_attr:
+            continue
+        ref_name = _extract_s3_bucket_ref(bucket_attr.expression)
         if ref_name:
             configured_buckets.add(ref_name)
             continue
-        literal_match = _BUCKET_LITERAL.search(top_body)
-        if literal_match:
-            configured_bucket_literals.add(literal_match.group(1))
+        expr_key = str(bucket_attr.expression.serialize()).strip()
+        if expr_key and expr_key not in {'""', "''"}:
+            configured_bucket_exprs.add(expr_key)
 
-    for match, body in _iter_blocks(text, "resource", "aws_s3_bucket"):
-        bucket_name = match.group(2)
-        if not bucket_name:
+    for child in tree.body.children:
+        if not isinstance(child, BlockRule):
             continue
-        literal_match = _BUCKET_LITERAL.search(_without_nested_blocks(body))
-        literal_bucket = literal_match.group(1) if literal_match else None
+        kind, labels = _block_parts(child)
+        if kind != "resource" or len(labels) < 2 or labels[0].lower() != "aws_s3_bucket":
+            continue
+        bucket_name = labels[1]
+        has_inline_logging = any(
+            isinstance(sub, BlockRule) and _block_parts(sub)[0] == "logging"
+            for sub in child.body.children
+        )
+        bucket_attr = _block_direct_attr(child, "bucket")
+        bucket_expr_key = str(bucket_attr.expression.serialize()).strip() if bucket_attr else None
+
         if (
-            bucket_name in configured_buckets
-            or (literal_bucket and literal_bucket in configured_bucket_literals)
-            or re.search(r"\blogging\s*\{", body, re.IGNORECASE)
+            has_inline_logging
+            or bucket_name in configured_buckets
+            or (bucket_expr_key and bucket_expr_key in configured_bucket_exprs)
         ):
             continue
 
-        line = _line_number(text, match.start())
+        line = child.meta.line
         findings.append(
             Finding(
                 "S3_LOGGING_MISSING",
                 "MEDIUM",
                 "S3 bucket has no access-logging configuration",
                 line,
-                _evidence(text, line),
+                _evidence(raw_text, line),
             )
         )
 
     return findings
 
 
-# Checks that run on comment-stripped text.
-CHECKS: tuple[Callable[[str], list[Finding]], ...] = (
+AST_CHECKS: tuple[Callable[[LarkRule, str], list[Finding]], ...] = (
     check_public_s3,
     check_open_ingress,
     check_wildcard_iam,
@@ -575,21 +924,15 @@ CHECKS: tuple[Callable[[str], list[Finding]], ...] = (
     check_missing_logging,
 )
 
-# Checks that must also see comments (a secret in a comment is still leaked).
-RAW_CHECKS: tuple[Callable[[str], list[Finding]], ...] = (
-    check_hardcoded_secrets,
-)
-
 
 def run_checks(terraform_text: str) -> list[dict]:
     """Run all checks and return JSON-friendly finding dictionaries."""
-    stripped = strip_comments(terraform_text)
+    tree = hcl2.parses(terraform_text)
     findings: list[Finding] = []
 
-    for check in CHECKS:
-        findings.extend(check(stripped))
-    for check in RAW_CHECKS:
-        findings.extend(check(terraform_text))
+    for check in AST_CHECKS:
+        findings.extend(check(tree, terraform_text))
+    findings.extend(check_hardcoded_secrets(terraform_text, tree))
 
     findings.sort(
         key=lambda item: (item.line, SEVERITY_RANK.get(item.severity, 99), item.rule_id)
@@ -600,6 +943,6 @@ def run_checks(terraform_text: str) -> list[dict]:
             finding.resource,
             finding.resource_type,
             finding.resource_name,
-        ) = _resource_context(stripped, finding.line)
+        ) = _resource_context_from_tree(tree, finding.line)
 
     return [finding.to_dict() for finding in findings]

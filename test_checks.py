@@ -609,3 +609,186 @@ resource "aws_s3_bucket_logging" "app" {
         f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
     ]
     assert logging_findings == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: parser compatibility & regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_module_storage_encrypted_false_is_detected():
+    terraform = '''
+module "rds" {
+  source            = "./modules/rds"
+  storage_encrypted = false
+}
+'''
+    findings = run_checks(terraform)
+    assert len(findings) == 1
+    assert findings[0]["rule_id"] == "UNENCRYPTED_STORAGE"
+    assert findings[0]["line"] == 4
+
+
+def test_wildcard_iam_in_locals_is_detected():
+    terraform = '''
+locals {
+  allow_stmt = {
+    Effect   = "Allow"
+    Action   = "s3:*"
+    Resource = "*"
+  }
+  deny_stmt = {
+    Effect   = "Deny"
+    Action   = "*"
+    Resource = "*"
+  }
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert [f["line"] for f in findings] == [5, 6]
+
+
+def test_security_group_ingress_attribute_list_of_objects_is_detected():
+    terraform = '''
+resource "aws_security_group" "web" {
+  name = "web"
+  ingress = [{
+    from_port        = 22
+    to_port          = 22
+    protocol         = "tcp"
+    cidr_blocks      = ["0.0.0.0/0"]
+    ipv6_cidr_blocks = []
+    prefix_list_ids  = []
+    security_groups  = []
+    self             = false
+    description      = "ssh"
+  }]
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "OPEN_INGRESS"]
+    assert len(findings) == 1
+    assert findings[0]["line"] == 8
+    assert findings[0]["resource"] == "aws_security_group.web"
+
+
+def test_heredoc_policy_with_template_expression_invalid_json_is_still_analysed():
+    terraform = '''
+resource "aws_iam_role_policy" "templated" {
+  name   = "templated"
+  role   = "demo"
+  policy = <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": ${var.bucket_arns_json}
+    }
+  ]
+}
+EOF
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert len(findings) == 1
+    assert findings[0]["line"] == 16
+    assert findings[0]["resource"] == "aws_iam_role_policy.templated"
+
+
+def test_braces_in_strings_do_not_cause_false_missing_logging():
+    terraform = '''
+resource "aws_s3_bucket" "b" {
+  bucket = "my-bucket"
+  tags   = { n = "}" }
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+'''
+    assert run_checks(terraform) == []
+
+
+def test_braces_in_strings_preserve_enclosing_ingress_and_resource_context():
+    terraform = '''
+resource "aws_security_group" "web" {
+  description = "}"
+
+  ingress {
+    description = "}"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+'''
+    findings = run_checks(terraform)
+    assert len(findings) == 1
+    assert findings[0]["rule_id"] == "OPEN_INGRESS"
+    assert findings[0]["line"] == 10
+    assert findings[0]["resource"] == "aws_security_group.web"
+
+
+def test_nested_quotes_in_interpolated_bucket_names_are_distinct():
+    terraform = '''
+resource "aws_s3_bucket" "prod" {
+  bucket = "${var.names["prod"]}"
+}
+
+resource "aws_s3_bucket" "dev" {
+  bucket = "${var.names["dev"]}"
+}
+
+resource "aws_s3_bucket_logging" "prod" {
+  bucket        = "${var.names["prod"]}"
+  target_bucket = "central-logs"
+  target_prefix = "prod/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert len(logging_findings) == 1
+    assert logging_findings[0]["resource"] == "aws_s3_bucket.dev"
+
+
+def test_unanalyzable_external_policy_warns_and_directive_heredoc_falls_back(capsys):
+    terraform = '''
+resource "aws_iam_policy" "external" {
+  name   = "external"
+  policy = file("${path.module}/policy.json")
+}
+
+resource "aws_iam_policy" "directive_heredoc" {
+  name   = "directive"
+  policy = <<EOF
+%{if var.enable}
+{
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "*"
+  }]
+}
+%{endif}
+EOF
+}
+'''
+    findings = run_checks(terraform)
+    captured = capsys.readouterr()
+
+    assert "Warning: line 4: policy expression 'file(...)' cannot be statically analysed." in captured.err
+    assert len(findings) == 1
+    assert findings[0]["rule_id"] == "IAM_WILDCARD"
+    assert findings[0]["line"] == 14
+    assert findings[0]["resource"] == "aws_iam_policy.directive_heredoc"
+
+
+
