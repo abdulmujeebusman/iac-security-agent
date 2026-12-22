@@ -143,6 +143,20 @@ def _block_end(text: str, open_brace: int) -> int:
     return len(text)
 
 
+def _without_nested_blocks(body: str) -> str:
+    """Return ``body`` with direct ``{ ... }`` child blocks removed."""
+    parts: list[str] = []
+    i = 0
+    while i < len(body):
+        brace = body.find("{", i)
+        if brace == -1:
+            parts.append(body[i:])
+            break
+        parts.append(body[i:brace])
+        i = _block_end(body, brace)
+    return "".join(parts)
+
+
 def _enclosing_blocks(text: str, position: int) -> list[tuple[str, int]]:
     """Return ``(header, open_brace_index)`` for each block around ``position``.
 
@@ -342,6 +356,16 @@ _IAM_ATTRIBUTE = re.compile(
     re.IGNORECASE,
 )
 _IAM_WILDCARD_VALUE = re.compile(r'"\*(?::\*)?"')
+_IAM_DENY_EFFECT = re.compile(r'"?\beffect"?\s*[=:]\s*"deny"', re.IGNORECASE)
+
+
+def _is_deny_statement(text: str, position: int) -> bool:
+    blocks = _enclosing_blocks(text, position)
+    if not blocks:
+        return False
+    _, open_brace = blocks[0]
+    statement_body = text[open_brace + 1 : _block_end(text, open_brace) - 1]
+    return bool(_IAM_DENY_EFFECT.search(_without_nested_blocks(statement_body)))
 
 
 def check_wildcard_iam(text: str) -> list[Finding]:
@@ -351,7 +375,7 @@ def check_wildcard_iam(text: str) -> list[Finding]:
     # Catches `Action = "*"`, `"Action": "*"`, `actions = ["s3:GetObject", "*"]`.
     for match in _IAM_ATTRIBUTE.finditer(text):
         wildcard = _IAM_WILDCARD_VALUE.search(match.group(2))
-        if not wildcard:
+        if not wildcard or _is_deny_statement(text, match.start()):
             continue
         line = _line_number(text, match.start(2) + wildcard.start())
         if line in seen:

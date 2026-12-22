@@ -413,3 +413,65 @@ def test_prompt_treats_findings_as_untrusted_data():
 def test_model_output_is_stripped_of_terminal_escapes():
     assert strip_control_chars("ok\x1b[31mred\x1b]0;title\x07\x00\n") == "okred\n"
     assert "\x1b" not in sanitize_review("**Security review of x**\x1b[2J done")
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: correctness regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_iam_deny_statements_with_wildcards_are_not_flagged():
+    terraform = '''
+data "aws_iam_policy_document" "enforce_tls" {
+  statement {
+    effect = "Deny"
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+    actions   = ["*"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_policy" "mixed" {
+  name = "mixed-policy"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Deny"
+        Action   = "*"
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "*"
+        Resource = "arn:aws:s3:::my-bucket/*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "heredoc_deny" {
+  name   = "heredoc-deny"
+  role   = "demo"
+  policy = <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert len(findings) == 1
+    assert findings[0]["resource"] == "aws_iam_policy.mixed"
+    assert findings[0]["evidence"] == 'Action   = "*"'
