@@ -609,3 +609,520 @@ resource "aws_s3_bucket_logging" "app" {
         f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
     ]
     assert logging_findings == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: parser compatibility & regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_module_storage_encrypted_false_is_detected():
+    terraform = '''
+module "rds" {
+  source            = "./modules/rds"
+  storage_encrypted = false
+}
+'''
+    findings = run_checks(terraform)
+    assert len(findings) == 1
+    assert findings[0]["rule_id"] == "UNENCRYPTED_STORAGE"
+    assert findings[0]["line"] == 4
+
+
+def test_wildcard_iam_in_locals_is_detected():
+    terraform = '''
+locals {
+  allow_stmt = {
+    Effect   = "Allow"
+    Action   = "s3:*"
+    Resource = "*"
+  }
+  deny_stmt = {
+    Effect   = "Deny"
+    Action   = "*"
+    Resource = "*"
+  }
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert [f["line"] for f in findings] == [5, 6]
+
+
+def test_security_group_ingress_attribute_list_of_objects_is_detected():
+    terraform = '''
+resource "aws_security_group" "web" {
+  name = "web"
+  ingress = [{
+    from_port        = 22
+    to_port          = 22
+    protocol         = "tcp"
+    cidr_blocks      = ["0.0.0.0/0"]
+    ipv6_cidr_blocks = []
+    prefix_list_ids  = []
+    security_groups  = []
+    self             = false
+    description      = "ssh"
+  }]
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "OPEN_INGRESS"]
+    assert len(findings) == 1
+    assert findings[0]["line"] == 8
+    assert findings[0]["resource"] == "aws_security_group.web"
+
+
+def test_heredoc_policy_with_template_expression_invalid_json_is_still_analysed():
+    terraform = '''
+resource "aws_iam_role_policy" "templated" {
+  name   = "templated"
+  role   = "demo"
+  policy = <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": ${var.bucket_arns_json}
+    }
+  ]
+}
+EOF
+}
+'''
+    findings = [f for f in run_checks(terraform) if f["rule_id"] == "IAM_WILDCARD"]
+    assert len(findings) == 1
+    assert findings[0]["line"] == 16
+    assert findings[0]["resource"] == "aws_iam_role_policy.templated"
+
+
+def test_braces_in_strings_do_not_cause_false_missing_logging():
+    terraform = '''
+resource "aws_s3_bucket" "b" {
+  bucket = "my-bucket"
+  tags   = { n = "}" }
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+'''
+    assert run_checks(terraform) == []
+
+
+def test_braces_in_strings_preserve_enclosing_ingress_and_resource_context():
+    terraform = '''
+resource "aws_security_group" "web" {
+  description = "}"
+
+  ingress {
+    description = "}"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+'''
+    findings = run_checks(terraform)
+    assert len(findings) == 1
+    assert findings[0]["rule_id"] == "OPEN_INGRESS"
+    assert findings[0]["line"] == 10
+    assert findings[0]["resource"] == "aws_security_group.web"
+
+
+def test_nested_quotes_in_interpolated_bucket_names_are_distinct():
+    terraform = '''
+resource "aws_s3_bucket" "prod" {
+  bucket = "${var.names["prod"]}"
+}
+
+resource "aws_s3_bucket" "dev" {
+  bucket = "${var.names["dev"]}"
+}
+
+resource "aws_s3_bucket_logging" "prod" {
+  bucket        = "${var.names["prod"]}"
+  target_bucket = "central-logs"
+  target_prefix = "prod/"
+}
+'''
+    logging_findings = [
+        f for f in run_checks(terraform) if f["rule_id"] == "S3_LOGGING_MISSING"
+    ]
+    assert len(logging_findings) == 1
+    assert logging_findings[0]["resource"] == "aws_s3_bucket.dev"
+
+
+def test_unanalyzable_external_policy_warns_and_directive_heredoc_falls_back(capsys):
+    terraform = '''
+resource "aws_iam_policy" "external" {
+  name   = "external"
+  policy = file("${path.module}/policy.json")
+}
+
+resource "aws_iam_policy" "directive_heredoc" {
+  name   = "directive"
+  policy = <<EOF
+%{if var.enable}
+{
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "*"
+  }]
+}
+%{endif}
+EOF
+}
+'''
+    findings = run_checks(terraform)
+    captured = capsys.readouterr()
+
+    assert "Warning: line 4: policy expression 'file(...)' cannot be statically analysed." in captured.err
+    assert len(findings) == 1
+    assert findings[0]["rule_id"] == "IAM_WILDCARD"
+    assert findings[0]["line"] == 14
+    assert findings[0]["resource"] == "aws_iam_policy.directive_heredoc"
+
+
+def test_cli_invalid_hcl_exits_2_with_file_and_line(tmp_path, capsys):
+    broken = tmp_path / "broken.tf"
+    broken.write_text(
+        'resource "aws_s3_bucket" "b" {\n'
+        '  bucket = "ok"\n'
+        "  acl =\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    assert main([str(broken), "--no-ai"]) == 2
+    captured = capsys.readouterr()
+    assert str(broken) in captured.err
+    assert "line 3" in captured.err
+    assert "No static findings detected." not in captured.out
+
+    # Even with --no-ai --fail-on high, parse failure must still exit 2.
+    assert main([str(broken), "--no-ai", "--fail-on", "high"]) == 2
+    captured = capsys.readouterr()
+    assert str(broken) in captured.err
+    assert "line 3" in captured.err
+
+
+def test_cli_invalid_hcl_still_reports_redacted_secrets_and_never_calls_ai(
+    tmp_path, capsys, monkeypatch
+):
+    fake_key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    secret_pw = "UltraSecretPass999"
+    broken_secret = tmp_path / "broken_secret.tf"
+    broken_secret.write_text(
+        'resource "aws_db_instance" "db" {\n'
+        f'  password = "{secret_pw}"\n'
+        "}\n"
+        f"# leaked_key = {fake_key}\n"
+        'resource "aws_s3_bucket" "broken" {\n'
+        "  bucket =\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # 1. With --no-ai --fail-on high: CRITICAL secret must not turn exit 2 into exit 1.
+    assert main([str(broken_secret), "--no-ai", "--fail-on", "high"]) == 2
+    captured = capsys.readouterr()
+    assert str(broken_secret) in captured.err
+    assert "line 6" in captured.err
+    assert "HARDCODED_SECRET" in captured.out
+    assert "<redacted>" in captured.out
+    assert secret_pw not in captured.out and secret_pw not in captured.err
+    assert fake_key not in captured.out and fake_key not in captured.err
+
+    # 2. Without --no-ai and with OPENROUTER_API_KEY set: AI must NEVER be called.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-dummy-key")
+    ai_called = False
+
+    def _forbid_ai(*_args, **_kwargs):
+        nonlocal ai_called
+        ai_called = True
+        raise AssertionError("explain_findings must not be called on parse failure")
+
+    import agent
+
+    monkeypatch.setattr(agent, "explain_findings", _forbid_ai)
+
+    assert main([str(broken_secret)]) == 2
+    captured = capsys.readouterr()
+    assert not ai_called
+    assert "AI REVIEW COMMENTS" not in captured.out
+    assert "HARDCODED_SECRET" in captured.out
+    assert secret_pw not in captured.out and secret_pw not in captured.err
+    assert fake_key not in captured.out and fake_key not in captured.err
+
+
+def test_variable_defaults_are_resolved_and_note_tfvars_override():
+    terraform = '''
+variable "open_cidr" {
+  default = "0.0.0.0/0"
+}
+
+variable "open_v6_list" {
+  default = ["::/0"]
+}
+
+variable "bucket_acl" {
+  default = "public-read"
+}
+
+variable "block_public" {
+  default = false
+}
+
+variable "encrypt_disk" {
+  default = false
+}
+
+variable "iam_action" {
+  default = "s3:*"
+}
+
+variable "bucket_names" {
+  default = {
+    prod = "my-prod-data"
+    dev  = "my-dev-data"
+  }
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks      = [var.open_cidr]
+    ipv6_cidr_blocks = var.open_v6_list
+  }
+}
+
+resource "aws_s3_bucket" "prod" {
+  bucket = var.bucket_names["prod"]
+  acl    = var.bucket_acl
+}
+
+resource "aws_s3_bucket_logging" "prod" {
+  bucket        = "my-prod-data"
+  target_bucket = "central-logs"
+  target_prefix = "prod/"
+}
+
+resource "aws_s3_bucket" "dev" {
+  bucket = var.bucket_names["dev"]
+}
+
+resource "aws_s3_bucket_public_access_block" "prod" {
+  bucket            = aws_s3_bucket.prod.id
+  block_public_acls = var.block_public
+}
+
+resource "aws_ebs_volume" "data" {
+  encrypted = var.encrypt_disk
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = [var.iam_action]
+    resources = ["arn:aws:s3:::my-prod-data/*"]
+  }
+}
+'''
+    findings = run_checks(terraform)
+    by_rule: dict[str, list[dict]] = {}
+    for finding in findings:
+        by_rule.setdefault(finding["rule_id"], []).append(finding)
+
+    assert len(by_rule["OPEN_INGRESS"]) == 2
+    assert [f["line"] for f in by_rule["OPEN_INGRESS"]] == [35, 36]
+    assert all(f["resource"] == "aws_security_group.web" for f in by_rule["OPEN_INGRESS"])
+
+    assert len(by_rule["S3_PUBLIC_ACL"]) == 1
+    assert by_rule["S3_PUBLIC_ACL"][0]["line"] == 42
+    assert by_rule["S3_PUBLIC_ACL"][0]["resource"] == "aws_s3_bucket.prod"
+
+    # prod logging matched via resolved map lookup; only dev is missing logging.
+    assert len(by_rule["S3_LOGGING_MISSING"]) == 1
+    assert by_rule["S3_LOGGING_MISSING"][0]["resource"] == "aws_s3_bucket.dev"
+    assert "tfvars" not in by_rule["S3_LOGGING_MISSING"][0]["title"].lower()
+
+    assert len(by_rule["S3_PUBLIC_ACCESS_BLOCK_DISABLED"]) == 1
+    assert by_rule["S3_PUBLIC_ACCESS_BLOCK_DISABLED"][0]["line"] == 57
+    assert by_rule["S3_PUBLIC_ACCESS_BLOCK_DISABLED"][0]["target_resource"] == "aws_s3_bucket.prod"
+
+    assert len(by_rule["UNENCRYPTED_STORAGE"]) == 1
+    assert by_rule["UNENCRYPTED_STORAGE"][0]["line"] == 61
+
+    assert len(by_rule["IAM_WILDCARD"]) == 1
+    assert by_rule["IAM_WILDCARD"][0]["line"] == 66
+
+    default_triggered = [
+        f for f in findings if f["rule_id"] != "S3_LOGGING_MISSING"
+    ]
+    assert len(default_triggered) == 6
+    for finding in default_triggered:
+        assert "default" in finding["title"].lower()
+        assert "tfvars" in finding["title"].lower()
+
+
+def test_safe_variable_defaults_and_variables_without_defaults_are_not_flagged():
+    terraform = '''
+variable "safe_cidr" {
+  default = "10.0.0.0/16"
+}
+
+variable "unset_cidr" {
+  type = string
+}
+
+variable "safe_acl" {
+  default = "private"
+}
+
+variable "unset_acl" {}
+
+variable "safe_flag" {
+  default = true
+}
+
+variable "unset_flag" {
+  type = bool
+}
+
+variable "safe_actions" {
+  default = ["s3:GetObject"]
+}
+
+variable "unset_actions" {
+  type = list(string)
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks = [var.safe_cidr, var.unset_cidr]
+  }
+}
+
+resource "aws_s3_bucket" "b" {
+  bucket = "safe-bucket"
+  acl    = var.safe_acl
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+
+resource "aws_s3_bucket" "b2" {
+  bucket = "safe-bucket-2"
+  acl    = var.unset_acl
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b2/"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "b" {
+  bucket                  = aws_s3_bucket.b.id
+  block_public_acls       = var.safe_flag
+  block_public_policy     = var.unset_flag
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_ebs_volume" "vol" {
+  encrypted = var.safe_flag
+}
+
+resource "aws_db_instance" "db" {
+  storage_encrypted = var.unset_flag
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = var.safe_actions
+    resources = ["arn:aws:s3:::safe-bucket/*"]
+  }
+  statement {
+    actions   = var.unset_actions
+    resources = ["arn:aws:s3:::safe-bucket/*"]
+  }
+}
+'''
+    assert run_checks(terraform) == []
+
+
+def test_self_referencing_and_circular_variable_defaults_do_not_crash():
+    terraform = '''
+variable "self_direct" {
+  default = var.self_direct
+}
+
+variable "self_interp" {
+  default = "${var.self_interp}-suffix"
+}
+
+variable "self_list" {
+  default = [var.self_list]
+}
+
+variable "cycle_a" {
+  default = var.cycle_b
+}
+
+variable "cycle_b" {
+  default = var.cycle_a
+}
+
+variable "map_a" {
+  default = {
+    k = var.map_b["k"]
+  }
+}
+
+variable "map_b" {
+  default = {
+    k = var.map_a["k"]
+  }
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks = [var.self_direct, var.cycle_a]
+  }
+}
+
+resource "aws_ebs_volume" "vol" {
+  encrypted = var.cycle_b
+}
+
+resource "aws_s3_bucket" "b" {
+  bucket = var.map_a["k"]
+  acl    = var.self_interp
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = var.self_list
+    resources = ["arn:aws:s3:::logs/*"]
+  }
+}
+'''
+    assert run_checks(terraform) == []
+
+
+
+
+
