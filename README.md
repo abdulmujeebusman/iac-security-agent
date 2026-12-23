@@ -31,7 +31,7 @@ This separation keeps detection predictable, makes the system easier to test, an
               +----------------------+
               |  Static Security     |
               |  Checks              |
-              |  Python + regex/text |
+              |  Python + python-hcl2|
               +----------+-----------+
                          |
                          v
@@ -61,15 +61,17 @@ The deterministic scanner decides what security issues exist in the supplied fin
 
 | Rule                              | What it detects                                                                                         | Severity |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------- | -------- |
-| `S3_PUBLIC_ACL`                   | Public S3 ACLs (`public-read`, `authenticated-read`, AllUsers grants)                                    | High     |
+| `S3_PUBLIC_ACL`                   | Public S3 ACLs (`public-read`, `public-read-write`, `authenticated-read`, AllUsers/AuthenticatedUsers grants) | High     |
 | `S3_PUBLIC_ACCESS_BLOCK_DISABLED` | Disabled S3 public-access protection                                                                    | High     |
-| `OPEN_INGRESS`                    | Ingress open to `0.0.0.0/0` or `::/0` (inline, dynamic, `aws_security_group_rule`, `aws_vpc_security_group_ingress_rule`, NACLs). Egress and routes are ignored | High     |
-| `IAM_WILDCARD`                    | `"*"` actions/resources, including inside lists and `aws_iam_policy_document`                           | High     |
-| `UNENCRYPTED_STORAGE`             | Explicitly disabled EBS/RDS encryption                                                                  | High     |
-| `HARDCODED_SECRET`                | AWS access keys, private keys, literal passwords/tokens/keys, sensitive variables with literal defaults | Critical |
-| `S3_LOGGING_MISSING`              | S3 buckets without access logging                                                                       | Medium   |
+| `OPEN_INGRESS`                    | Ingress open to `0.0.0.0/0` or `::/0` (inline, `ingress = [{...}]`, dynamic, `aws_security_group_rule`, `aws_vpc_security_group_ingress_rule`, NACLs). Egress and routes are ignored | High     |
+| `IAM_WILDCARD`                    | `"*"` and service wildcards (`s3:*`, `iam:*`, etc.) on Allow/default-Allow statements across `aws_iam_policy_document`, `jsonencode`, JSON heredocs (with text fallback for templated non-JSON heredocs), and `locals`; `Effect = "Deny"` statements are ignored | High     |
+| `UNENCRYPTED_STORAGE`             | Explicitly disabled `encrypted` / `storage_encrypted` settings (including in modules and `locals`)      | High     |
+| `HARDCODED_SECRET`                | AWS access keys, private keys, literal passwords/tokens/keys (including in comments), and sensitive variables with literal defaults | Critical |
+| `S3_LOGGING_MISSING`              | S3 buckets without inline `logging {}` or matching `aws_s3_bucket_logging` (by resource ref, interpolated ref, or bucket name/expression) | Medium   |
 
-The checks are intentionally lightweight and focused on demonstrating the agent architecture. This project is **not a complete Terraform parser or a replacement for production IaC security tooling**.
+Structural checks run on the `python-hcl2` syntax tree with 1-based line numbers and resolve `variable` `default` values (scalars, lists, maps, index lookups, and `"${var.*}"` interpolations). Findings triggered via a variable default are anchored at the resource attribute line and note `(via variable default; may be overridden by tfvars)` in the title. Secret checks run on the original raw text (without resolving `var.*` references at usage sites) so credentials in comments or heredocs are still caught.
+
+The checks are intentionally lightweight and focused on demonstrating the agent architecture. This project is **not a replacement for production IaC security tooling**.
 
 ## Security hardening
 
@@ -171,7 +173,12 @@ This runs the deterministic checks without making an API request.
 python main.py infra/main.tf --no-ai --fail-on high
 ```
 
-The command exits with status `1` when any finding is at or above the chosen severity (`critical`, `high`, `medium`, `low`). The default is `none`, which always exits `0`. Status `2` means invalid input.
+The command exits with status `1` when any finding is at or above the chosen severity (`critical`, `high`, `medium`, `low`). The default is `none`, which always exits `0`.
+
+Status `2` means invalid input or **invalid Terraform HCL syntax**:
+* When HCL parsing fails, the CLI prints the file path and error line to `stderr` (without echoing raw source tokens) and exits `2`, even if `--fail-on` is set.
+* Raw-text secret scanning still runs on unparseable files, printing any redacted `HARDCODED_SECRET` findings to `stdout`.
+* The AI explanation layer is never called when parsing fails.
 
 ### Review a clean configuration
 
@@ -211,7 +218,7 @@ Run the automated test suite:
 python -m pytest -q
 ```
 
-The current test suite covers the security rules, finding structure, resource context, severity levels, ordering, CLI behavior and separate S3 logging resources.
+The current test suite covers the security rules, `python-hcl2` parsing (including braces in strings and nested-quote interpolations), variable default resolution and cycles, unevaluated-expression fallbacks and warnings, finding structure, resource context, severity levels, ordering, CLI behavior (including invalid HCL exit codes and raw-text secret scanning), review sanitization, and separate S3 logging resources.
 
 ## Why use an agent?
 
@@ -231,7 +238,13 @@ The agent is deliberately grounded in the scanner's findings rather than being a
 
 This is a hackathon-sized security reviewer, not a production IaC security platform.
 
-The current checks use lightweight text and regular-expression matching, so they may produce false positives or miss Terraform constructs that a full HCL parser would understand.
+The scanner uses `python-hcl2` to parse individual `.tf` files, with these known limits:
+
+* **Single-file analysis only.** Cross-file references, modules, variables, and resources defined in other `.tf` files are not resolved together.
+* **Variable defaults may be overridden.** `.tfvars` files, `-var` flags, and `TF_VAR_*` environment variables are not loaded. Findings triggered via a `variable` `default` note that `tfvars` may override the value.
+* **Unresolved expressions.** `local.*` references, function calls (such as `concat(...)` and `file(...)`), conditionals (`? :`), `for` expressions, variables without defaults, and self-referencing or circular variables are not statically evaluated. When a security-relevant attribute cannot be evaluated, the scanner falls back to checking any embedded static string literals or prints a line-numbered warning to `stderr` rather than treating it as silently safe.
+* **External policy expressions.** Policy attributes using non-`jsonencode` calls such as `file(...)` cannot be statically analysed and emit a warning on `stderr`.
+* **Templated inline JSON policies.** Inline heredoc policies whose template expressions (e.g. `${...}`, `%{if ...}`) make them invalid JSON fall back to text-based IAM matching.
 
 The project also does not:
 
