@@ -455,6 +455,52 @@ def _resolved_bool(
     return False, 0, False
 
 
+def _expr_is_incomplete(res: Any) -> bool:
+    if res is _UNRESOLVED:
+        return True
+    if isinstance(res, _EvalItem) and isinstance(res.value, list):
+        return any(el is _UNRESOLVED for el in res.value)
+    return False
+
+
+def _strings_from_eval(res: Any) -> list[tuple[str, int, bool]]:
+    if not isinstance(res, _EvalItem):
+        return []
+    if isinstance(res.value, str):
+        return [(res.value, res.line, res.via_default)]
+    if isinstance(res.value, list):
+        return [
+            (el.value, el.line, el.via_default or res.via_default)
+            for el in res.value
+            if isinstance(el, _EvalItem) and isinstance(el.value, str)
+        ]
+    return []
+
+
+def _fallback_string_literals(expr: Any) -> list[tuple[str, int]]:
+    """Collect static string literals inside an unevaluated HCL expression."""
+    found: list[tuple[str, int]] = []
+    if not isinstance(expr, LarkRule):
+        return found
+    for sub, _ in _walk_ast(expr):
+        if isinstance(sub, StringRule) and not _has_interpolation(sub):
+            found.append((str(sub.serialize(_PLAIN_STR_OPTS)), sub.meta.line))
+    return found
+
+
+def _warn_unevaluated(
+    line: int, attr_name: str, warned: set[tuple[int, str]]
+) -> None:
+    key = (line, attr_name)
+    if key in warned:
+        return
+    warned.add(key)
+    print(
+        f"Warning: line {line}: attribute '{attr_name}' could not be statically evaluated.",
+        file=sys.stderr,
+    )
+
+
 _S3_BUCKET_REF_SERIALIZED = re.compile(
     r'^"?\$\{\s*aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)\s*\}"?$',
     re.IGNORECASE,
@@ -585,6 +631,7 @@ def check_public_s3(
     var_defaults = var_defaults or {}
     findings: list[Finding] = []
     seen_acl_lines: set[int] = set()
+    warned: set[tuple[int, str]] = set()
 
     def add_public_acl(line: int, via_default: bool = False) -> None:
         if line in seen_acl_lines:
@@ -604,14 +651,25 @@ def check_public_s3(
         if isinstance(node, (AttributeRule, ObjectElemRule)):
             key = _key_name(node).lower()
             if key == "acl":
-                sval = _resolved_string(node.expression, var_defaults)
-                if sval and sval[0].lower() in _PUBLIC_ACLS:
-                    add_public_acl(sval[1], sval[2])
+                res = _eval_expr(node.expression, var_defaults)
+                if isinstance(res, _EvalItem) and isinstance(res.value, str):
+                    if res.value.lower() in _PUBLIC_ACLS:
+                        add_public_acl(res.line, res.via_default)
+                elif res is _UNRESOLVED:
+                    emitted = False
+                    for lit_val, lit_line in _fallback_string_literals(node.expression):
+                        if lit_val.lower() in _PUBLIC_ACLS:
+                            add_public_acl(lit_line)
+                            emitted = True
+                    if not emitted:
+                        _warn_unevaluated(_node_line(node), _key_name(node), warned)
             elif key in _PUBLIC_ACCESS_BLOCK_ATTRS:
-                is_false, line, via_default = _resolved_bool(
-                    node.expression, False, var_defaults
-                )
-                if is_false:
+                res = _eval_expr(node.expression, var_defaults)
+                if res is _UNRESOLVED:
+                    _warn_unevaluated(_node_line(node), _key_name(node), warned)
+                    continue
+                if isinstance(res, _EvalItem) and res.value is False:
+                    line, via_default = res.line, res.via_default
                     target_resource = None
                     for anc in reversed(ancestors):
                         if isinstance(anc, BlockRule):
@@ -668,7 +726,9 @@ _CIDR_ATTRS = {
 
 
 def _is_ingress_context(
-    ancestors: tuple[LarkRule, ...], var_defaults: dict[str, Any]
+    ancestors: tuple[LarkRule, ...],
+    var_defaults: dict[str, Any],
+    warned: set[tuple[int, str]] | None = None,
 ) -> tuple[bool, bool]:
     """Decide whether a CIDR attribute controls inbound traffic; return ``(is_ingress, via_default)``."""
     for anc in reversed(ancestors):
@@ -700,19 +760,24 @@ def _is_ingress_context(
                 return True, False
             if rtype == "aws_security_group_rule":
                 type_attr = _block_direct_attr(anc, "type")
-                sval = _resolved_string(type_attr.expression, var_defaults) if type_attr else None
-                if sval and sval[0].lower() == "ingress":
-                    return True, sval[2]
+                if type_attr:
+                    res = _eval_expr(type_attr.expression, var_defaults)
+                    if res is _UNRESOLVED and warned is not None:
+                        _warn_unevaluated(_node_line(type_attr), _key_name(type_attr), warned)
+                    if isinstance(res, _EvalItem) and isinstance(res.value, str) and res.value.lower() == "ingress":
+                        return True, res.via_default
                 return False, False
             if rtype == "aws_network_acl_rule":
                 egress_attr = _block_direct_attr(anc, "egress")
                 if egress_attr:
-                    is_true, _, _ = _resolved_bool(egress_attr.expression, True, var_defaults)
-                    if is_true:
-                        return False, False
-                    is_false, _, via_def = _resolved_bool(egress_attr.expression, False, var_defaults)
-                    if is_false:
-                        return True, via_def
+                    res = _eval_expr(egress_attr.expression, var_defaults)
+                    if res is _UNRESOLVED and warned is not None:
+                        _warn_unevaluated(_node_line(egress_attr), _key_name(egress_attr), warned)
+                    if isinstance(res, _EvalItem):
+                        if res.value is True:
+                            return False, False
+                        if res.value is False:
+                            return True, res.via_default
                 return True, False
             return False, False
 
@@ -724,25 +789,49 @@ def check_open_ingress(
 ) -> list[Finding]:
     var_defaults = var_defaults or {}
     findings: list[Finding] = []
+    warned: set[tuple[int, str]] = set()
 
     for node, ancestors in _walk_ast(tree, skip_variables=True):
         if not isinstance(node, (AttributeRule, ObjectElemRule)):
             continue
         if _key_name(node).lower() not in _CIDR_ATTRS:
             continue
-        is_ingress, ctx_via_default = _is_ingress_context(ancestors, var_defaults)
+        is_ingress, ctx_via_default = _is_ingress_context(ancestors, var_defaults, warned)
         if not is_ingress:
             continue
 
-        for val, line, via_default in _resolved_string_list(node.expression, var_defaults):
+        res = _eval_expr(node.expression, var_defaults)
+        seen_pairs: set[tuple[int, str]] = set()
+        emitted = False
+
+        for val, line, via_default in _strings_from_eval(res):
             if val not in {"0.0.0.0/0", "::/0"}:
                 continue
-            if val == "::/0":
-                base_title = "Network ingress is open to the entire IPv6 internet"
-            else:
-                base_title = "Network ingress is open to the entire IPv4 internet"
+            seen_pairs.add((line, val))
+            emitted = True
+            base_title = (
+                "Network ingress is open to the entire IPv6 internet"
+                if val == "::/0"
+                else "Network ingress is open to the entire IPv4 internet"
+            )
             title = _title_with_default(base_title, via_default or ctx_via_default)
             findings.append(Finding("OPEN_INGRESS", "HIGH", title, line, _evidence(raw_text, line)))
+
+        if _expr_is_incomplete(res):
+            for lit_val, lit_line in _fallback_string_literals(node.expression):
+                if lit_val not in {"0.0.0.0/0", "::/0"} or (lit_line, lit_val) in seen_pairs:
+                    continue
+                seen_pairs.add((lit_line, lit_val))
+                emitted = True
+                base_title = (
+                    "Network ingress is open to the entire IPv6 internet"
+                    if lit_val == "::/0"
+                    else "Network ingress is open to the entire IPv4 internet"
+                )
+                title = _title_with_default(base_title, ctx_via_default)
+                findings.append(Finding("OPEN_INGRESS", "HIGH", title, lit_line, _evidence(raw_text, lit_line)))
+            if not emitted:
+                _warn_unevaluated(_node_line(node), _key_name(node), warned)
 
     return findings
 
@@ -959,6 +1048,10 @@ def _analyse_inline_policy_text(
 
 
 _POLICY_ATTR_NAMES = {"policy", "assume_role_policy"}
+_POLICY_DOC_REF = re.compile(
+    r'^"?\$\{\s*data\.aws_iam_policy_document\.([A-Za-z0-9_-]+)\.json\s*\}"?$',
+    re.IGNORECASE,
+)
 
 
 def check_wildcard_iam(
@@ -967,6 +1060,18 @@ def check_wildcard_iam(
     var_defaults = var_defaults or {}
     findings: list[Finding] = []
     seen: set[int] = set()
+    warned: set[tuple[int, str]] = set()
+
+    defined_policy_docs: set[str] = set()
+    for child in tree.body.children:
+        if isinstance(child, BlockRule):
+            kind, labels = _block_parts(child)
+            if (
+                kind == "data"
+                and len(labels) >= 2
+                and labels[0].lower() == "aws_iam_policy_document"
+            ):
+                defined_policy_docs.add(labels[1])
 
     for node, ancestors in _walk_ast(tree, skip_variables=True):
         if isinstance(node, (AttributeRule, ObjectElemRule)):
@@ -975,28 +1080,52 @@ def check_wildcard_iam(
                 if _container_is_deny(ancestors, var_defaults):
                     continue
                 is_action = key.startswith("action")
-                for val, line, via_default in _resolved_string_list(
-                    node.expression, var_defaults
-                ):
+                res = _eval_expr(node.expression, var_defaults)
+                emitted = False
+                for val, line, via_default in _strings_from_eval(res):
                     matched = (
                         bool(_IAM_ACTION_WILDCARD_VALUE.match(val))
                         if is_action
                         else val == "*"
                     )
-                    if matched and line not in seen:
-                        seen.add(line)
-                        findings.append(
-                            Finding(
-                                "IAM_WILDCARD",
-                                "HIGH",
-                                _title_with_default(
-                                    "IAM policy grants a wildcard action or resource",
-                                    via_default,
-                                ),
-                                line,
-                                _evidence(raw_text, line),
+                    if matched:
+                        emitted = True
+                        if line not in seen:
+                            seen.add(line)
+                            findings.append(
+                                Finding(
+                                    "IAM_WILDCARD",
+                                    "HIGH",
+                                    _title_with_default(
+                                        "IAM policy grants a wildcard action or resource",
+                                        via_default,
+                                    ),
+                                    line,
+                                    _evidence(raw_text, line),
+                                )
                             )
+                if _expr_is_incomplete(res):
+                    for lit_val, lit_line in _fallback_string_literals(node.expression):
+                        matched = (
+                            bool(_IAM_ACTION_WILDCARD_VALUE.match(lit_val))
+                            if is_action
+                            else lit_val == "*"
                         )
+                        if matched:
+                            emitted = True
+                            if lit_line not in seen:
+                                seen.add(lit_line)
+                                findings.append(
+                                    Finding(
+                                        "IAM_WILDCARD",
+                                        "HIGH",
+                                        "IAM policy grants a wildcard action or resource",
+                                        lit_line,
+                                        _evidence(raw_text, lit_line),
+                                    )
+                                )
+                    if not emitted:
+                        _warn_unevaluated(_node_line(node), _key_name(node), warned)
             elif key in _POLICY_ATTR_NAMES:
                 inner_expr = _unwrap_expr(node.expression)
                 if isinstance(inner_expr, FunctionCallRule):
@@ -1007,7 +1136,7 @@ def check_wildcard_iam(
                             f"'{fn_name}(...)' cannot be statically analysed.",
                             file=sys.stderr,
                         )
-                elif not isinstance(inner_expr, (StringRule, HeredocTemplateRule)):
+                elif not isinstance(inner_expr, (StringRule, HeredocTemplateRule, ObjectRule)):
                     sval = _resolved_string(node.expression, var_defaults)
                     if sval and sval[2]:
                         before = len(findings)
@@ -1018,6 +1147,12 @@ def check_wildcard_iam(
                             added.line = sval[1]
                             added.evidence = _evidence(raw_text, sval[1])
                             added.title = _title_with_default(added.title, True)
+                    else:
+                        doc_match = _POLICY_DOC_REF.match(
+                            str(node.expression.serialize()).strip()
+                        )
+                        if not (doc_match and doc_match.group(1) in defined_policy_docs):
+                            _warn_unevaluated(_node_line(node), _key_name(node), warned)
 
         elif isinstance(node, HeredocTemplateRule):
             body = str(node.serialize(_PLAIN_STR_OPTS))
@@ -1037,24 +1172,26 @@ def check_unencrypted_storage(
 ) -> list[Finding]:
     var_defaults = var_defaults or {}
     findings: list[Finding] = []
+    warned: set[tuple[int, str]] = set()
     for node, _ in _walk_ast(tree, skip_variables=True):
         if not isinstance(node, (AttributeRule, ObjectElemRule)):
             continue
         if _key_name(node).lower() not in {"encrypted", "storage_encrypted"}:
             continue
-        is_false, line, via_default = _resolved_bool(
-            node.expression, False, var_defaults
-        )
-        if is_false:
+        res = _eval_expr(node.expression, var_defaults)
+        if res is _UNRESOLVED:
+            _warn_unevaluated(_node_line(node), _key_name(node), warned)
+            continue
+        if isinstance(res, _EvalItem) and res.value is False:
             findings.append(
                 Finding(
                     "UNENCRYPTED_STORAGE",
                     "HIGH",
                     _title_with_default(
-                        "Storage encryption is explicitly disabled", via_default
+                        "Storage encryption is explicitly disabled", res.via_default
                     ),
-                    line,
-                    _evidence(raw_text, line),
+                    res.line,
+                    _evidence(raw_text, res.line),
                 )
             )
     return findings

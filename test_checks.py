@@ -1123,6 +1123,118 @@ data "aws_iam_policy_document" "doc" {
     assert run_checks(terraform) == []
 
 
+def test_unevaluated_expressions_fall_back_to_literals():
+    terraform = '''
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks = [for x in ["0.0.0.0/0"] : x]
+  }
+  ingress {
+    cidr_blocks = concat(var.extra, ["::/0"])
+  }
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = [for a in ["s3:*"] : a]
+    resources = ["arn:aws:s3:::bucket/*"]
+  }
+}
+
+resource "aws_s3_bucket" "b" {
+  bucket = "demo-bucket"
+  acl    = var.open ? "public-read" : "private"
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+'''
+    findings = run_checks(terraform)
+    by_rule: dict[str, list[dict]] = {}
+    for f in findings:
+        by_rule.setdefault(f["rule_id"], []).append(f)
+
+    assert len(by_rule["OPEN_INGRESS"]) == 2
+    assert by_rule["OPEN_INGRESS"][0]["line"] == 4
+    assert by_rule["OPEN_INGRESS"][0]["resource"] == "aws_security_group.web"
+    assert by_rule["OPEN_INGRESS"][1]["line"] == 7
+    assert "IPv6" in by_rule["OPEN_INGRESS"][1]["title"]
+
+    assert len(by_rule["IAM_WILDCARD"]) == 1
+    assert by_rule["IAM_WILDCARD"][0]["line"] == 13
+    assert by_rule["IAM_WILDCARD"][0]["resource"] == "data.aws_iam_policy_document.doc"
+
+    assert len(by_rule["S3_PUBLIC_ACL"]) == 1
+    assert by_rule["S3_PUBLIC_ACL"][0]["line"] == 20
+    assert by_rule["S3_PUBLIC_ACL"][0]["resource"] == "aws_s3_bucket.b"
+
+
+def test_unevaluated_security_attributes_without_literals_warn_with_line(capsys):
+    terraform = '''
+variable "unset_flag" {
+  type = bool
+}
+
+variable "unset_acl" {
+  type = string
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks = local.open_cidrs
+  }
+}
+
+resource "aws_ebs_volume" "vol1" {
+  encrypted = local.enc
+}
+
+resource "aws_ebs_volume" "vol2" {
+  encrypted = var.flag ? false : true
+}
+
+resource "aws_s3_bucket_public_access_block" "pab" {
+  bucket                  = aws_s3_bucket.b.id
+  block_public_acls       = var.unset_flag
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket" "b" {
+  bucket = "demo-bucket"
+  acl    = var.unset_acl
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = local.acts
+    resources = ["arn:aws:s3:::demo-bucket/*"]
+  }
+}
+
+resource "aws_iam_policy" "pol" {
+  name   = "pol"
+  policy = local.policy_json
+}
+'''
+    run_checks(terraform)
+    stderr = capsys.readouterr().err
+
+    for line_no in (12, 17, 21, 26, 34, 44, 51):
+        assert f"Warning: line {line_no}:" in stderr, (
+            f"expected warning for line {line_no}, got:\n{stderr}"
+        )
+
+
+
 
 
 
