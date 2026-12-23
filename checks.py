@@ -27,16 +27,36 @@ from hcl2.rules.abstract import LarkRule
 from hcl2.rules.base import AttributeRule, BlockRule, ExprTermRule
 from hcl2.rules.containers import ObjectElemRule, ObjectRule, TupleRule
 from hcl2.rules.functions import FunctionCallRule
-from hcl2.rules.literal_rules import LiteralValueRule
-from hcl2.rules.strings import HeredocTemplateRule, InterpolationRule, StringRule
+from hcl2.rules.indexing import GetAttrExprTermRule, IndexExprTermRule
+from hcl2.rules.literal_rules import IdentifierRule, LiteralValueRule
+from hcl2.rules.strings import (
+    HeredocTemplateRule,
+    InterpolationRule,
+    StringPartRule,
+    StringRule,
+)
 from lark.exceptions import LarkError
 
 SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 MAX_EVIDENCE_CHARS = 180
 REDACTED = "<redacted>"
+MAX_VAR_DEPTH = 16
+DEFAULT_OVERRIDE_NOTE = " (via variable default; may be overridden by tfvars)"
 
 _PLAIN_STR_OPTS = SerializationOptions(preserve_heredocs=False, strip_string_quotes=True)
+_UNRESOLVED = object()
+
+
+@dataclass(frozen=True)
+class _EvalItem:
+    value: Any
+    line: int
+    via_default: bool = False
+
+
+def _title_with_default(title: str, via_default: bool) -> str:
+    return f"{title}{DEFAULT_OVERRIDE_NOTE}" if via_default else title
 
 
 class TerraformParseError(ValueError):
@@ -168,13 +188,20 @@ def _matches(pattern: str, text: str, flags: int = re.IGNORECASE) -> list[tuple[
 # HCL2 AST helpers
 # ---------------------------------------------------------------------------
 
-def _walk_ast(node: LarkRule, ancestors: tuple[LarkRule, ...] = ()) -> Iterator[tuple[LarkRule, tuple[LarkRule, ...]]]:
+def _walk_ast(
+    node: LarkRule,
+    ancestors: tuple[LarkRule, ...] = (),
+    *,
+    skip_variables: bool = False,
+) -> Iterator[tuple[LarkRule, tuple[LarkRule, ...]]]:
     """Yield ``(rule_node, ancestors)`` in pre-order across the HCL2 IR tree."""
+    if skip_variables and isinstance(node, BlockRule) and _block_parts(node)[0] == "variable":
+        return
     yield node, ancestors
     next_ancestors = ancestors + (node,)
     for child in getattr(node, "children", ()) or ():
         if isinstance(child, LarkRule):
-            yield from _walk_ast(child, next_ancestors)
+            yield from _walk_ast(child, next_ancestors, skip_variables=skip_variables)
 
 
 def _block_parts(block: BlockRule) -> tuple[str, list[str]]:
@@ -221,21 +248,6 @@ def _string_value(node: Any) -> tuple[str, int, bool] | None:
     return None
 
 
-def _iter_string_values(expr: Any) -> list[tuple[str, int, bool]]:
-    inner = _unwrap_expr(expr)
-    if isinstance(inner, StringRule):
-        item = _string_value(inner)
-        return [item] if item else []
-    if isinstance(inner, TupleRule):
-        items: list[tuple[str, int, bool]] = []
-        for elem in inner.elements:
-            item = _string_value(elem)
-            if item:
-                items.append(item)
-        return items
-    return []
-
-
 def _is_bool_literal(expr: Any, expected: bool) -> tuple[bool, int]:
     inner = _unwrap_expr(expr)
     if isinstance(inner, LiteralValueRule) and inner.serialize() is expected:
@@ -249,6 +261,198 @@ def _block_direct_attr(block: BlockRule, name: str) -> AttributeRule | None:
         if isinstance(child, AttributeRule) and _key_name(child).lower() == target:
             return child
     return None
+
+
+def _collect_var_defaults(tree: LarkRule) -> dict[str, Any]:
+    """Map variable names to their ``default`` AST expressions."""
+    defaults: dict[str, Any] = {}
+    for child in tree.body.children:
+        if not isinstance(child, BlockRule):
+            continue
+        kind, labels = _block_parts(child)
+        if kind != "variable" or not labels:
+            continue
+        default_attr = _block_direct_attr(child, "default")
+        if default_attr is not None:
+            defaults[labels[0]] = default_attr.expression
+    return defaults
+
+
+def _reanchor_eval(item: _EvalItem, line: int, via_default: bool) -> _EvalItem:
+    use_default = item.via_default or via_default
+    val = item.value
+    if isinstance(val, list):
+        val = [
+            _reanchor_eval(el, line, use_default) if isinstance(el, _EvalItem) else el
+            for el in val
+        ]
+    elif isinstance(val, dict):
+        val = {
+            k: (_reanchor_eval(v, line, use_default) if isinstance(v, _EvalItem) else v)
+            for k, v in val.items()
+        }
+    return _EvalItem(val, line, use_default)
+
+
+def _node_line(node: Any, fallback: int = 1) -> int:
+    meta = getattr(node, "meta", None)
+    if meta is not None and not getattr(meta, "empty", True):
+        return meta.line
+    return fallback
+
+
+def _eval_expr(
+    node: Any,
+    var_defaults: dict[str, Any],
+    visiting: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> _EvalItem | object:
+    """Evaluate literals and ``var.*`` defaults with cycle and depth protection."""
+    if depth > MAX_VAR_DEPTH:
+        return _UNRESOLVED
+
+    outer_line = _node_line(node)
+    inner = _unwrap_expr(node)
+    line = _node_line(inner, outer_line)
+
+    if isinstance(inner, LiteralValueRule):
+        return _EvalItem(inner.serialize(), line, False)
+
+    if isinstance(inner, StringRule):
+        chunks: list[str] = []
+        used_default = False
+        for child in inner.children:
+            if not isinstance(child, StringPartRule):
+                continue
+            content = child.content
+            if isinstance(content, InterpolationRule):
+                sub = _eval_expr(content.expression, var_defaults, visiting, depth + 1)
+                if not isinstance(sub, _EvalItem) or not isinstance(
+                    sub.value, (str, int, float, bool)
+                ):
+                    return _UNRESOLVED
+                if isinstance(sub.value, bool):
+                    chunks.append("true" if sub.value else "false")
+                else:
+                    chunks.append(str(sub.value))
+                used_default = used_default or sub.via_default
+            elif isinstance(content, LarkRule):
+                return _UNRESOLVED
+            else:
+                txt = str(child.serialize(_PLAIN_STR_OPTS))
+                if txt.startswith("$${"):
+                    txt = "${" + txt[3:]
+                elif txt.startswith("%%{"):
+                    txt = "%{" + txt[3:]
+                chunks.append(txt)
+        return _EvalItem("".join(chunks), line, used_default)
+
+    if isinstance(inner, TupleRule):
+        elems = [
+            _eval_expr(elem, var_defaults, visiting, depth + 1)
+            for elem in inner.elements
+        ]
+        return _EvalItem(elems, line, False)
+
+    if isinstance(inner, ObjectRule):
+        mapping: dict[str, Any] = {}
+        for child in inner.children:
+            if isinstance(child, ObjectElemRule):
+                mapping[_key_name(child)] = _eval_expr(
+                    child.expression, var_defaults, visiting, depth + 1
+                )
+        return _EvalItem(mapping, line, False)
+
+    if isinstance(inner, GetAttrExprTermRule):
+        base = _unwrap_expr(inner.expr_term)
+        attr_name = str(inner.get_attr.serialize(_PLAIN_STR_OPTS)).lstrip(".")
+        if isinstance(base, IdentifierRule) and str(base.serialize(_PLAIN_STR_OPTS)) == "var":
+            if attr_name in visiting or attr_name not in var_defaults:
+                return _UNRESOLVED
+            resolved = _eval_expr(
+                var_defaults[attr_name],
+                var_defaults,
+                visiting | {attr_name},
+                depth + 1,
+            )
+            if not isinstance(resolved, _EvalItem):
+                return _UNRESOLVED
+            return _reanchor_eval(resolved, line, via_default=True)
+
+        base_eval = _eval_expr(inner.expr_term, var_defaults, visiting, depth + 1)
+        if (
+            isinstance(base_eval, _EvalItem)
+            and isinstance(base_eval.value, dict)
+            and attr_name in base_eval.value
+        ):
+            target = base_eval.value[attr_name]
+            if isinstance(target, _EvalItem):
+                return _reanchor_eval(target, line, via_default=base_eval.via_default)
+        return _UNRESOLVED
+
+    if isinstance(inner, IndexExprTermRule):
+        base_eval = _eval_expr(inner.children[0], var_defaults, visiting, depth + 1)
+        idx_eval = _eval_expr(
+            inner.children[1].index_expression, var_defaults, visiting, depth + 1
+        )
+        if not isinstance(base_eval, _EvalItem) or not isinstance(idx_eval, _EvalItem):
+            return _UNRESOLVED
+        used_default = base_eval.via_default or idx_eval.via_default
+        if (
+            isinstance(base_eval.value, dict)
+            and isinstance(idx_eval.value, str)
+            and idx_eval.value in base_eval.value
+        ):
+            target = base_eval.value[idx_eval.value]
+            if isinstance(target, _EvalItem):
+                return _reanchor_eval(target, line, via_default=used_default)
+        elif (
+            isinstance(base_eval.value, list)
+            and isinstance(idx_eval.value, int)
+            and not isinstance(idx_eval.value, bool)
+            and 0 <= idx_eval.value < len(base_eval.value)
+        ):
+            target = base_eval.value[idx_eval.value]
+            if isinstance(target, _EvalItem):
+                return _reanchor_eval(target, line, via_default=used_default)
+        return _UNRESOLVED
+
+    return _UNRESOLVED
+
+
+def _resolved_string(
+    expr: Any, var_defaults: dict[str, Any]
+) -> tuple[str, int, bool] | None:
+    res = _eval_expr(expr, var_defaults)
+    if isinstance(res, _EvalItem) and isinstance(res.value, str):
+        return res.value, res.line, res.via_default
+    return None
+
+
+def _resolved_string_list(
+    expr: Any, var_defaults: dict[str, Any]
+) -> list[tuple[str, int, bool]]:
+    res = _eval_expr(expr, var_defaults)
+    if not isinstance(res, _EvalItem):
+        return []
+    if isinstance(res.value, str):
+        return [(res.value, res.line, res.via_default)]
+    if isinstance(res.value, list):
+        return [
+            (el.value, el.line, el.via_default or res.via_default)
+            for el in res.value
+            if isinstance(el, _EvalItem) and isinstance(el.value, str)
+        ]
+    return []
+
+
+def _resolved_bool(
+    expr: Any, expected: bool, var_defaults: dict[str, Any]
+) -> tuple[bool, int, bool]:
+    res = _eval_expr(expr, var_defaults)
+    if isinstance(res, _EvalItem) and res.value is expected:
+        return True, res.line, res.via_default
+    return False, 0, False
 
 
 _S3_BUCKET_REF_SERIALIZED = re.compile(
@@ -375,11 +579,14 @@ _PUBLIC_ACCESS_BLOCK_ATTRS = {
 }
 
 
-def check_public_s3(tree: LarkRule, raw_text: str) -> list[Finding]:
+def check_public_s3(
+    tree: LarkRule, raw_text: str, var_defaults: dict[str, Any] | None = None
+) -> list[Finding]:
+    var_defaults = var_defaults or {}
     findings: list[Finding] = []
     seen_acl_lines: set[int] = set()
 
-    def add_public_acl(line: int) -> None:
+    def add_public_acl(line: int, via_default: bool = False) -> None:
         if line in seen_acl_lines:
             return
         seen_acl_lines.add(line)
@@ -387,21 +594,23 @@ def check_public_s3(tree: LarkRule, raw_text: str) -> list[Finding]:
             Finding(
                 "S3_PUBLIC_ACL",
                 "HIGH",
-                "S3 bucket may be publicly accessible",
+                _title_with_default("S3 bucket may be publicly accessible", via_default),
                 line,
                 _evidence(raw_text, line),
             )
         )
 
-    for node, ancestors in _walk_ast(tree):
+    for node, ancestors in _walk_ast(tree, skip_variables=True):
         if isinstance(node, (AttributeRule, ObjectElemRule)):
             key = _key_name(node).lower()
             if key == "acl":
-                sval = _string_value(node.expression)
-                if sval and not sval[2] and sval[0].lower() in _PUBLIC_ACLS:
-                    add_public_acl(sval[1])
+                sval = _resolved_string(node.expression, var_defaults)
+                if sval and sval[0].lower() in _PUBLIC_ACLS:
+                    add_public_acl(sval[1], sval[2])
             elif key in _PUBLIC_ACCESS_BLOCK_ATTRS:
-                is_false, line = _is_bool_literal(node.expression, False)
+                is_false, line, via_default = _resolved_bool(
+                    node.expression, False, var_defaults
+                )
                 if is_false:
                     target_resource = None
                     for anc in reversed(ancestors):
@@ -421,12 +630,18 @@ def check_public_s3(tree: LarkRule, raw_text: str) -> list[Finding]:
                         Finding(
                             "S3_PUBLIC_ACCESS_BLOCK_DISABLED",
                             "HIGH",
-                            "S3 public-access protection is disabled",
+                            _title_with_default(
+                                "S3 public-access protection is disabled", via_default
+                            ),
                             line,
                             _evidence(raw_text, line),
                             target_resource=target_resource,
                         )
                     )
+            else:
+                sval = _resolved_string(node.expression, var_defaults)
+                if sval and _PUBLIC_GRANT_URI.search(sval[0]):
+                    add_public_acl(sval[1], sval[2])
 
         elif isinstance(node, StringRule):
             text_val = str(node.serialize(_PLAIN_STR_OPTS))
@@ -452,15 +667,17 @@ _CIDR_ATTRS = {
 }
 
 
-def _is_ingress_context(ancestors: tuple[LarkRule, ...]) -> bool:
-    """Decide whether a CIDR attribute inside ``ancestors`` controls inbound traffic."""
+def _is_ingress_context(
+    ancestors: tuple[LarkRule, ...], var_defaults: dict[str, Any]
+) -> tuple[bool, bool]:
+    """Decide whether a CIDR attribute controls inbound traffic; return ``(is_ingress, via_default)``."""
     for anc in reversed(ancestors):
         if isinstance(anc, (AttributeRule, ObjectElemRule)):
             key = _key_name(anc).lower()
             if key == "ingress":
-                return True
+                return True, False
             if key in {"egress", "route"}:
-                return False
+                return False, False
             continue
 
         if not isinstance(anc, BlockRule):
@@ -473,46 +690,58 @@ def _is_ingress_context(ancestors: tuple[LarkRule, ...]) -> bool:
             kind = labels[0].lower()
 
         if kind == "ingress":
-            return True
+            return True, False
         if kind in {"egress", "route"}:
-            return False
+            return False, False
 
         if kind == "resource" and len(labels) >= 2:
             rtype = labels[0].lower()
             if rtype == "aws_vpc_security_group_ingress_rule":
-                return True
+                return True, False
             if rtype == "aws_security_group_rule":
                 type_attr = _block_direct_attr(anc, "type")
-                sval = _string_value(type_attr.expression) if type_attr else None
-                return bool(sval and not sval[2] and sval[0].lower() == "ingress")
+                sval = _resolved_string(type_attr.expression, var_defaults) if type_attr else None
+                if sval and sval[0].lower() == "ingress":
+                    return True, sval[2]
+                return False, False
             if rtype == "aws_network_acl_rule":
                 egress_attr = _block_direct_attr(anc, "egress")
-                if egress_attr and _is_bool_literal(egress_attr.expression, True)[0]:
-                    return False
-                return True
-            return False
+                if egress_attr:
+                    is_true, _, _ = _resolved_bool(egress_attr.expression, True, var_defaults)
+                    if is_true:
+                        return False, False
+                    is_false, _, via_def = _resolved_bool(egress_attr.expression, False, var_defaults)
+                    if is_false:
+                        return True, via_def
+                return True, False
+            return False, False
 
-    return False
+    return False, False
 
 
-def check_open_ingress(tree: LarkRule, raw_text: str) -> list[Finding]:
+def check_open_ingress(
+    tree: LarkRule, raw_text: str, var_defaults: dict[str, Any] | None = None
+) -> list[Finding]:
+    var_defaults = var_defaults or {}
     findings: list[Finding] = []
 
-    for node, ancestors in _walk_ast(tree):
+    for node, ancestors in _walk_ast(tree, skip_variables=True):
         if not isinstance(node, (AttributeRule, ObjectElemRule)):
             continue
         if _key_name(node).lower() not in _CIDR_ATTRS:
             continue
-        if not _is_ingress_context(ancestors):
+        is_ingress, ctx_via_default = _is_ingress_context(ancestors, var_defaults)
+        if not is_ingress:
             continue
 
-        for val, line, has_interp in _iter_string_values(node.expression):
-            if has_interp or val not in {"0.0.0.0/0", "::/0"}:
+        for val, line, via_default in _resolved_string_list(node.expression, var_defaults):
+            if val not in {"0.0.0.0/0", "::/0"}:
                 continue
             if val == "::/0":
-                title = "Network ingress is open to the entire IPv6 internet"
+                base_title = "Network ingress is open to the entire IPv6 internet"
             else:
-                title = "Network ingress is open to the entire IPv4 internet"
+                base_title = "Network ingress is open to the entire IPv4 internet"
+            title = _title_with_default(base_title, via_default or ctx_via_default)
             findings.append(Finding("OPEN_INGRESS", "HIGH", title, line, _evidence(raw_text, line)))
 
     return findings
@@ -531,18 +760,20 @@ _FALLBACK_RESOURCE_WILDCARD = re.compile(r'"\*"')
 _FALLBACK_DENY_EFFECT = re.compile(r'"?\beffect"?\s*[=:]\s*"deny"', re.IGNORECASE)
 
 
-def _container_is_deny(ancestors: tuple[LarkRule, ...]) -> bool:
+def _container_is_deny(
+    ancestors: tuple[LarkRule, ...], var_defaults: dict[str, Any]
+) -> bool:
     """True when the innermost enclosing HCL block or object sets ``effect = "Deny"``."""
     for anc in reversed(ancestors):
         if isinstance(anc, BlockRule):
             effect_attr = _block_direct_attr(anc, "effect")
-            sval = _string_value(effect_attr.expression) if effect_attr else None
-            return bool(sval and not sval[2] and sval[0].lower() == "deny")
+            sval = _resolved_string(effect_attr.expression, var_defaults) if effect_attr else None
+            return bool(sval and sval[0].lower() == "deny")
         if isinstance(anc, ObjectRule):
             for child in anc.children:
                 if isinstance(child, ObjectElemRule) and _key_name(child).lower() == "effect":
-                    sval = _string_value(child.expression)
-                    return bool(sval and not sval[2] and sval[0].lower() == "deny")
+                    sval = _resolved_string(child.expression, var_defaults)
+                    return bool(sval and sval[0].lower() == "deny")
             return False
     return False
 
@@ -730,20 +961,23 @@ def _analyse_inline_policy_text(
 _POLICY_ATTR_NAMES = {"policy", "assume_role_policy"}
 
 
-def check_wildcard_iam(tree: LarkRule, raw_text: str) -> list[Finding]:
+def check_wildcard_iam(
+    tree: LarkRule, raw_text: str, var_defaults: dict[str, Any] | None = None
+) -> list[Finding]:
+    var_defaults = var_defaults or {}
     findings: list[Finding] = []
     seen: set[int] = set()
 
-    for node, ancestors in _walk_ast(tree):
+    for node, ancestors in _walk_ast(tree, skip_variables=True):
         if isinstance(node, (AttributeRule, ObjectElemRule)):
             key = _key_name(node).lower()
             if key in {"action", "actions", "resource", "resources"}:
-                if _container_is_deny(ancestors):
+                if _container_is_deny(ancestors, var_defaults):
                     continue
                 is_action = key.startswith("action")
-                for val, line, has_interp in _iter_string_values(node.expression):
-                    if has_interp:
-                        continue
+                for val, line, via_default in _resolved_string_list(
+                    node.expression, var_defaults
+                ):
                     matched = (
                         bool(_IAM_ACTION_WILDCARD_VALUE.match(val))
                         if is_action
@@ -755,7 +989,10 @@ def check_wildcard_iam(tree: LarkRule, raw_text: str) -> list[Finding]:
                             Finding(
                                 "IAM_WILDCARD",
                                 "HIGH",
-                                "IAM policy grants a wildcard action or resource",
+                                _title_with_default(
+                                    "IAM policy grants a wildcard action or resource",
+                                    via_default,
+                                ),
                                 line,
                                 _evidence(raw_text, line),
                             )
@@ -770,6 +1007,17 @@ def check_wildcard_iam(tree: LarkRule, raw_text: str) -> list[Finding]:
                             f"'{fn_name}(...)' cannot be statically analysed.",
                             file=sys.stderr,
                         )
+                elif not isinstance(inner_expr, (StringRule, HeredocTemplateRule)):
+                    sval = _resolved_string(node.expression, var_defaults)
+                    if sval and sval[2]:
+                        before = len(findings)
+                        _analyse_inline_policy_text(
+                            sval[0], sval[1], raw_text, seen, findings
+                        )
+                        for added in findings[before:]:
+                            added.line = sval[1]
+                            added.evidence = _evidence(raw_text, sval[1])
+                            added.title = _title_with_default(added.title, True)
 
         elif isinstance(node, HeredocTemplateRule):
             body = str(node.serialize(_PLAIN_STR_OPTS))
@@ -784,20 +1032,27 @@ def check_wildcard_iam(tree: LarkRule, raw_text: str) -> list[Finding]:
     return findings
 
 
-def check_unencrypted_storage(tree: LarkRule, raw_text: str) -> list[Finding]:
+def check_unencrypted_storage(
+    tree: LarkRule, raw_text: str, var_defaults: dict[str, Any] | None = None
+) -> list[Finding]:
+    var_defaults = var_defaults or {}
     findings: list[Finding] = []
-    for node, _ in _walk_ast(tree):
+    for node, _ in _walk_ast(tree, skip_variables=True):
         if not isinstance(node, (AttributeRule, ObjectElemRule)):
             continue
         if _key_name(node).lower() not in {"encrypted", "storage_encrypted"}:
             continue
-        is_false, line = _is_bool_literal(node.expression, False)
+        is_false, line, via_default = _resolved_bool(
+            node.expression, False, var_defaults
+        )
         if is_false:
             findings.append(
                 Finding(
                     "UNENCRYPTED_STORAGE",
                     "HIGH",
-                    "Storage encryption is explicitly disabled",
+                    _title_with_default(
+                        "Storage encryption is explicitly disabled", via_default
+                    ),
                     line,
                     _evidence(raw_text, line),
                 )
@@ -901,10 +1156,14 @@ def check_hardcoded_secrets(text: str, tree: LarkRule | None = None) -> list[Fin
     return findings
 
 
-def check_missing_logging(tree: LarkRule, raw_text: str) -> list[Finding]:
+def check_missing_logging(
+    tree: LarkRule, raw_text: str, var_defaults: dict[str, Any] | None = None
+) -> list[Finding]:
+    var_defaults = var_defaults or {}
     findings: list[Finding] = []
 
     configured_buckets: set[str] = set()
+    configured_bucket_names: set[str] = set()
     configured_bucket_exprs: set[str] = set()
 
     for child in tree.body.children:
@@ -920,6 +1179,9 @@ def check_missing_logging(tree: LarkRule, raw_text: str) -> list[Finding]:
         if ref_name:
             configured_buckets.add(ref_name)
             continue
+        resolved = _resolved_string(bucket_attr.expression, var_defaults)
+        if resolved and resolved[0]:
+            configured_bucket_names.add(resolved[0])
         expr_key = str(bucket_attr.expression.serialize()).strip()
         if expr_key and expr_key not in {'""', "''"}:
             configured_bucket_exprs.add(expr_key)
@@ -936,11 +1198,18 @@ def check_missing_logging(tree: LarkRule, raw_text: str) -> list[Finding]:
             for sub in child.body.children
         )
         bucket_attr = _block_direct_attr(child, "bucket")
+        resolved = (
+            _resolved_string(bucket_attr.expression, var_defaults)
+            if bucket_attr
+            else None
+        )
+        resolved_bucket_name = resolved[0] if resolved and resolved[0] else None
         bucket_expr_key = str(bucket_attr.expression.serialize()).strip() if bucket_attr else None
 
         if (
             has_inline_logging
             or bucket_name in configured_buckets
+            or (resolved_bucket_name and resolved_bucket_name in configured_bucket_names)
             or (bucket_expr_key and bucket_expr_key in configured_bucket_exprs)
         ):
             continue
@@ -959,7 +1228,7 @@ def check_missing_logging(tree: LarkRule, raw_text: str) -> list[Finding]:
     return findings
 
 
-AST_CHECKS: tuple[Callable[[LarkRule, str], list[Finding]], ...] = (
+AST_CHECKS: tuple[Callable[[LarkRule, str, dict[str, Any]], list[Finding]], ...] = (
     check_public_s3,
     check_open_ingress,
     check_wildcard_iam,
@@ -1026,10 +1295,11 @@ def run_checks(terraform_text: str) -> list[dict]:
             findings=[finding.to_dict() for finding in secret_findings],
         ) from exc
 
+    var_defaults = _collect_var_defaults(tree)
     findings: list[Finding] = []
 
     for check in AST_CHECKS:
-        findings.extend(check(tree, terraform_text))
+        findings.extend(check(tree, terraform_text, var_defaults))
     findings.extend(check_hardcoded_secrets(terraform_text, tree))
 
     findings.sort(

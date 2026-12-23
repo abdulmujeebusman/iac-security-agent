@@ -863,5 +863,266 @@ def test_cli_invalid_hcl_still_reports_redacted_secrets_and_never_calls_ai(
     assert fake_key not in captured.out and fake_key not in captured.err
 
 
+def test_variable_defaults_are_resolved_and_note_tfvars_override():
+    terraform = '''
+variable "open_cidr" {
+  default = "0.0.0.0/0"
+}
+
+variable "open_v6_list" {
+  default = ["::/0"]
+}
+
+variable "bucket_acl" {
+  default = "public-read"
+}
+
+variable "block_public" {
+  default = false
+}
+
+variable "encrypt_disk" {
+  default = false
+}
+
+variable "iam_action" {
+  default = "s3:*"
+}
+
+variable "bucket_names" {
+  default = {
+    prod = "my-prod-data"
+    dev  = "my-dev-data"
+  }
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks      = [var.open_cidr]
+    ipv6_cidr_blocks = var.open_v6_list
+  }
+}
+
+resource "aws_s3_bucket" "prod" {
+  bucket = var.bucket_names["prod"]
+  acl    = var.bucket_acl
+}
+
+resource "aws_s3_bucket_logging" "prod" {
+  bucket        = "my-prod-data"
+  target_bucket = "central-logs"
+  target_prefix = "prod/"
+}
+
+resource "aws_s3_bucket" "dev" {
+  bucket = var.bucket_names["dev"]
+}
+
+resource "aws_s3_bucket_public_access_block" "prod" {
+  bucket            = aws_s3_bucket.prod.id
+  block_public_acls = var.block_public
+}
+
+resource "aws_ebs_volume" "data" {
+  encrypted = var.encrypt_disk
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = [var.iam_action]
+    resources = ["arn:aws:s3:::my-prod-data/*"]
+  }
+}
+'''
+    findings = run_checks(terraform)
+    by_rule: dict[str, list[dict]] = {}
+    for finding in findings:
+        by_rule.setdefault(finding["rule_id"], []).append(finding)
+
+    assert len(by_rule["OPEN_INGRESS"]) == 2
+    assert [f["line"] for f in by_rule["OPEN_INGRESS"]] == [35, 36]
+    assert all(f["resource"] == "aws_security_group.web" for f in by_rule["OPEN_INGRESS"])
+
+    assert len(by_rule["S3_PUBLIC_ACL"]) == 1
+    assert by_rule["S3_PUBLIC_ACL"][0]["line"] == 42
+    assert by_rule["S3_PUBLIC_ACL"][0]["resource"] == "aws_s3_bucket.prod"
+
+    # prod logging matched via resolved map lookup; only dev is missing logging.
+    assert len(by_rule["S3_LOGGING_MISSING"]) == 1
+    assert by_rule["S3_LOGGING_MISSING"][0]["resource"] == "aws_s3_bucket.dev"
+    assert "tfvars" not in by_rule["S3_LOGGING_MISSING"][0]["title"].lower()
+
+    assert len(by_rule["S3_PUBLIC_ACCESS_BLOCK_DISABLED"]) == 1
+    assert by_rule["S3_PUBLIC_ACCESS_BLOCK_DISABLED"][0]["line"] == 57
+    assert by_rule["S3_PUBLIC_ACCESS_BLOCK_DISABLED"][0]["target_resource"] == "aws_s3_bucket.prod"
+
+    assert len(by_rule["UNENCRYPTED_STORAGE"]) == 1
+    assert by_rule["UNENCRYPTED_STORAGE"][0]["line"] == 61
+
+    assert len(by_rule["IAM_WILDCARD"]) == 1
+    assert by_rule["IAM_WILDCARD"][0]["line"] == 66
+
+    default_triggered = [
+        f for f in findings if f["rule_id"] != "S3_LOGGING_MISSING"
+    ]
+    assert len(default_triggered) == 6
+    for finding in default_triggered:
+        assert "default" in finding["title"].lower()
+        assert "tfvars" in finding["title"].lower()
+
+
+def test_safe_variable_defaults_and_variables_without_defaults_are_not_flagged():
+    terraform = '''
+variable "safe_cidr" {
+  default = "10.0.0.0/16"
+}
+
+variable "unset_cidr" {
+  type = string
+}
+
+variable "safe_acl" {
+  default = "private"
+}
+
+variable "unset_acl" {}
+
+variable "safe_flag" {
+  default = true
+}
+
+variable "unset_flag" {
+  type = bool
+}
+
+variable "safe_actions" {
+  default = ["s3:GetObject"]
+}
+
+variable "unset_actions" {
+  type = list(string)
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks = [var.safe_cidr, var.unset_cidr]
+  }
+}
+
+resource "aws_s3_bucket" "b" {
+  bucket = "safe-bucket"
+  acl    = var.safe_acl
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+
+resource "aws_s3_bucket" "b2" {
+  bucket = "safe-bucket-2"
+  acl    = var.unset_acl
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b2/"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "b" {
+  bucket                  = aws_s3_bucket.b.id
+  block_public_acls       = var.safe_flag
+  block_public_policy     = var.unset_flag
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_ebs_volume" "vol" {
+  encrypted = var.safe_flag
+}
+
+resource "aws_db_instance" "db" {
+  storage_encrypted = var.unset_flag
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = var.safe_actions
+    resources = ["arn:aws:s3:::safe-bucket/*"]
+  }
+  statement {
+    actions   = var.unset_actions
+    resources = ["arn:aws:s3:::safe-bucket/*"]
+  }
+}
+'''
+    assert run_checks(terraform) == []
+
+
+def test_self_referencing_and_circular_variable_defaults_do_not_crash():
+    terraform = '''
+variable "self_direct" {
+  default = var.self_direct
+}
+
+variable "self_interp" {
+  default = "${var.self_interp}-suffix"
+}
+
+variable "self_list" {
+  default = [var.self_list]
+}
+
+variable "cycle_a" {
+  default = var.cycle_b
+}
+
+variable "cycle_b" {
+  default = var.cycle_a
+}
+
+variable "map_a" {
+  default = {
+    k = var.map_b["k"]
+  }
+}
+
+variable "map_b" {
+  default = {
+    k = var.map_a["k"]
+  }
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    cidr_blocks = [var.self_direct, var.cycle_a]
+  }
+}
+
+resource "aws_ebs_volume" "vol" {
+  encrypted = var.cycle_b
+}
+
+resource "aws_s3_bucket" "b" {
+  bucket = var.map_a["k"]
+  acl    = var.self_interp
+
+  logging {
+    target_bucket = "logs"
+    target_prefix = "b/"
+  }
+}
+
+data "aws_iam_policy_document" "doc" {
+  statement {
+    actions   = var.self_list
+    resources = ["arn:aws:s3:::logs/*"]
+  }
+}
+'''
+    assert run_checks(terraform) == []
+
+
+
 
 
